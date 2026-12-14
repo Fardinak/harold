@@ -3,3 +3,4 @@ logs/
 *.wav
 target/
 __pycache__/
+.claude/worktrees/
