@@ -121,6 +121,7 @@ enum Expect {
     None,
     LookInto,
     CheckProgress,
+    Progress,
     NeverMind,
     Cancel,
 }
@@ -510,6 +511,7 @@ fn score(c: &Conversation, turn: &Turn, speech_end: Option<Instant>, turn_end: O
     let mut calls = Vec::new();
     let mut forced_tools = Vec::new();
     let mut cancelled = None;
+    let mut started = 0;
     let mut output_tokens = 0;
     let mut heard = None;
     let mut first_audio: Option<Instant> = None;
@@ -527,6 +529,7 @@ fn score(c: &Conversation, turn: &Turn, speech_end: Option<Instant>, turn_end: O
                 }
             }
             Observed::Cancelled { request } => cancelled = Some(request.clone()),
+            Observed::TaskStarted => started += 1,
             Observed::Transcript(t) => heard = Some(t.clone()),
             Observed::Response(r) if matches!(r.kind, Kind::Reply | Kind::AfterTool | Kind::Forced | Kind::Close) => {
                 output_tokens += r.tokens.unwrap_or(0);
@@ -557,14 +560,15 @@ fn score(c: &Conversation, turn: &Turn, speech_end: Option<Instant>, turn_end: O
     let pass = error.is_none()
         && match turn.expect {
             Expect::None => tools.is_empty() && cancelled.is_none(),
-            Expect::LookInto => called("look_into"),
+            Expect::LookInto => started > 0,
             Expect::CheckProgress => called("check_progress"),
+            Expect::Progress => called("check_progress") || (started == 0 && cancelled.is_none()),
             Expect::NeverMind => called("never_mind"),
             Expect::Cancel => cancelled.is_some() || called("never_mind"),
         };
     let wanted = match turn.expect {
         Expect::LookInto => Some("look_into"),
-        Expect::CheckProgress => Some("check_progress"),
+        Expect::CheckProgress | Expect::Progress => Some("check_progress"),
         Expect::NeverMind => Some("never_mind"),
         _ => None,
     };

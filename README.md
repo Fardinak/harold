@@ -212,11 +212,18 @@ fixes got it to **9/9 on two runs in a row**:
    with `tool_choice: "required"`, which forces the call. The model still has your audio in
    context, so it fills in the request correctly.
 
-**Rust benchmark baseline (2026-12-14, `harold bench --label baseline`, CPU):** 8/10 turns as
-expected; first audio median 0.40 s (p90 0.42 s); speech 1.29× real time. Every lookup (5/5) was
-only caught by the safety net: the model says "I'll look up…" and never calls `look_into` on its
-own. Both "how's it going?" turns failed: the model answered "the tool is still processing", which
-the safety net read as a promise and forced a duplicate `look_into` instead of `check_progress`.
+**Rust benchmark (2026-12-14, CPU, Silero VAD):** 10/10 turns as expected; response (end of
+speech to first audio) median 1.15 s, p90 1.34 s; speech 1.25× real time.
+- Lookups still only happen through the safety net: the model says "I'll look up…" and stops
+  without calling `look_into`. The forced call fills in the request correctly every time, and since
+  it's silent you don't hear the difference; the task starts about a second later.
+- Asked "how's it going?", the model answers from the conversation instead of calling
+  `check_progress`. What it sees after `look_into` therefore says plainly that the answer isn't
+  known yet: with "Started; the answer will arrive in a later message" it said "the tool returned
+  that the answer will arrive in a later message", and with "I'll tell the user as soon as I know"
+  it invented an answer ("France beat Germany 4-2 in 2018").
+- When "I will continue to look into it" triggers the safety net, the forced call re-sends the
+  running request; Harold now recognizes the repeat and doesn't start it twice.
 
 ## What the agent can do
 

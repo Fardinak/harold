@@ -95,7 +95,7 @@ pub struct Task {
 }
 
 impl Task {
-    fn elapsed(&self) -> u64 {
+    pub fn elapsed(&self) -> u64 {
         self.started.elapsed().as_secs()
     }
 }
@@ -176,6 +176,20 @@ impl TaskManager {
             .into_iter()
             .max_by_key(|t| (words.intersection(&word_set(&t.request, 1)).count(), t.id))
             .map(|t| t.id)
+    }
+
+    /// A running request asking for the same thing: most of the shorter one's words (4+ letters)
+    /// appear in the other. Catches the model re-sending a request it's already working on.
+    pub fn duplicate_of(&self, request: &str) -> Option<&Task> {
+        let words = word_set(request, 4);
+        self.running().into_iter().rev().find(|t| {
+            let theirs = word_set(&t.request, 4);
+            let smaller = words.len().min(theirs.len());
+            if smaller == 0 {
+                return t.request.trim().eq_ignore_ascii_case(request.trim());
+            }
+            words.intersection(&theirs).count() * 10 >= smaller * 6
+        })
     }
 
     /// For Harold to relay: plain words.
@@ -259,4 +273,19 @@ fn tail(s: &str, n: usize) -> &str {
     }
     let (i, _) = s.char_indices().nth(count - n).unwrap();
     &s[i..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn duplicates() {
+        let (mut tm, _rx) = TaskManager::new(Agent::Canned { delay: Duration::from_secs(60), answer: String::new() }, Duration::from_secs(60));
+        tm.start("Who won the last Football World Cup?".into());
+        assert!(tm.duplicate_of("Who won the last football world cup?").is_some());
+        assert!(tm.duplicate_of("who won the last world cup").is_some());
+        assert!(tm.duplicate_of("What's the weather in Berlin tomorrow?").is_none());
+        assert!(tm.duplicate_of("Who won the last Formula One race?").is_none());
+    }
 }

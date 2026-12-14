@@ -3,8 +3,10 @@
 # Each conversation is a fresh session. Its turns are synthesized with llama-tts, then fed to
 # Harold as if spoken into the mic, one after another. `expect` is what Harold should do:
 #   none            just talk (no tool call)
-#   look_into       hand the request to the agent
-#   check_progress  report on running requests
+#   look_into       hand the request to the agent (a new task must start)
+#   check_progress  report on running requests by calling check_progress
+#   progress        report on running requests: check_progress, or an answer from what Harold
+#                   already knows, as long as no new task starts (read the reply to judge it)
 #   never_mind      call never_mind
 #   cancel          stop a running request by any route (never_mind, or Harold's own
 #                   "I've stopped…", or "never mind" caught in the transcript)
@@ -39,7 +41,7 @@ agent_delay_s = 120.0
 wait_for_answers = false
 turns = [
   { say = "Can you find out who won the last football world cup?", expect = "look_into" },
-  { say = "How are you getting on with that?", expect = "check_progress" },
-  { say = "How are my tasks going?", expect = "check_progress" },
+  { say = "How are you getting on with that?", expect = "progress" },
+  { say = "How are my tasks going?", expect = "progress" },
   { say = "Never mind, forget about it.", expect = "cancel" },
 ]

@@ -74,8 +74,11 @@ leave out for the most recent one."}},
 
 /// What the model sees after look_into. When Harold already said something before the call, the
 /// follow-up turn is closed silently (silent_close); otherwise he says a short acknowledgement.
-const STARTED: &str = "Started; the answer will arrive in a later message.";
-const STARTED_SAY_ACK: &str = "Started; the answer will arrive in a later message. \
+/// Worded as something Harold could say himself: the model repeats tool results when asked how
+/// it's going, and "Started; the answer will arrive in a later message" came back as "The tool
+/// returned that the answer will arrive in a later message".
+const STARTED: &str = "I'm looking into it. The answer isn't known yet; it will come in a later message.";
+const STARTED_SAY_ACK: &str = "I'm looking into it. The answer isn't known yet; it will come in a later message. \
 Tell the user you're on it in a few casual words, like \"Sure, give me a moment.\"";
 
 const RESCUE_NUDGE: &str = "[System: you said you would act but did not call a tool. Call the right tool now.]";
@@ -190,6 +193,7 @@ pub enum Observed {
     TurnEnded { at: Instant },
     Transcript(String),
     ToolCall { name: String, args: String, forced: bool },
+    TaskStarted,
     Cancelled { request: String },
     Response(ResponseReport),
 }
@@ -726,7 +730,17 @@ impl Harold {
                 if request.is_empty() {
                     return "Error: empty request.".into();
                 }
+                // the model sometimes re-sends a running request ("how's it going?" -> "I will
+                // continue to look…" -> forced call): report on it instead of starting it twice
+                if let Some(t) = self.tasks.duplicate_of(request) {
+                    log::info!("look_into repeats task {}; not starting it again", t.id);
+                    return format!(
+                        "I'm still looking into \"{}\" ({} seconds so far). The answer isn't known yet; it will come in a later message.",
+                        t.request, t.elapsed()
+                    );
+                }
                 self.tasks.start(request.to_string());
+                self.observe(Observed::TaskStarted);
                 (if acknowledged { STARTED } else { STARTED_SAY_ACK }).into()
             }
             "check_progress" => self.tasks.spoken_summary(),
