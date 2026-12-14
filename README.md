@@ -13,7 +13,7 @@ mic ─▶ VAD ─▶ llama-server /v1/realtime (LFM3-Audio-2B) ─▶ speaker
 - **Model:** [LFM3-Audio-2B](https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF), Q4_K_M + Q8_0 audio projector
   (about 1.4 GB). It takes speech in and gives speech + text out, with native tool calling.
 - **Server:** llama.cpp `llama-server` (≥ b11960), realtime WebSocket API, on the **CPU** (see results below).
-- **Turn-taking:** half-duplex. The client decides when you've stopped talking (energy VAD, the server
+- **Turn-taking:** half-duplex. The client decides when you've stopped talking (Silero VAD, the server
   has no turn detection), and the mic is ignored while Harold speaks so he can't hear himself.
 
 ## Setup
@@ -27,6 +27,7 @@ mkdir -p models && cd models
 B=https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/resolve/main
 curl -LO $B/LFM3-Audio-2B-Q4_K_M.gguf
 curl -LO $B/mmproj-LFM3-Audio-2B-Q8_0.gguf
+curl -LO https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx
 cd ..
 
 cd app && cargo build --release
@@ -44,7 +45,7 @@ cd app && cargo build --release
 ./target/release/harold --text --no-speak  # text only, quickest way to check tool calling
 ```
 
-Flags override the config for one run: `--paused`/`--active`, `--prebuffer`, `--vad-margin`,
+Flags override the config for one run: `--paused`/`--active`, `--prebuffer`, `--vad silero|energy`, `--vad-margin`,
 `--vad-end-ms`, `--mic-gain`, `--agent-cmd "..."`, `--overlay waves|orb|none`, `--no-server`,
 `--gpu`, `-v` to log protocol events. `harold --help` lists them all.
 
@@ -63,6 +64,9 @@ start_paused = true
 [server]
 model = "/home/fardin/Projects/harold/models/LFM3-Audio-2B-Q4_K_M.gguf"
 mmproj = "/home/fardin/Projects/harold/models/mmproj-LFM3-Audio-2B-Q8_0.gguf"
+
+[vad]
+silero_model = "/home/fardin/Projects/harold/models/silero_vad.onnx"
 ```
 
 Logs (the conversation log and llama-server's output) go to `log_dir`, default
@@ -147,17 +151,31 @@ speaking speed, run after him it costs nothing noticeable. The transcript shows 
 
 `--no-transcript` turns it off. With an old `-np 1` server Harold warns and runs without it.
 
+## Turn detection
+
+Harold decides when your turn starts and ends with [Silero VAD](https://github.com/snakers4/silero-vad),
+a 2 MB neural voice detector run in-process with `tract` (pure Rust, no ONNX Runtime): about 1.2 ms
+of CPU per 32 ms of audio. Every 32 ms it gives a speech probability; a turn opens after 200 ms
+above `vad.threshold` (0.5) and closes after `vad.end_ms` (800) below it (0.15 lower while you
+talk, so a soft syllable doesn't end your turn).
+
+It tells speech from other sound: in `cargo test silero`, white noise and a steady tone both
+opened a turn with the old loudness-based detector and didn't with Silero, while real speech opens
+one with either. `vad.engine = "energy"` (or `--vad energy`) switches back to loudness above an
+adaptive noise floor, which needs no model.
+
 ## Mic check
 
 ```sh
-harold --mic-check            # live level meter + when your turn would start/end
+harold --mic-check            # live level, Silero's speech probability, and when your turn would start/end
 ```
 
 The MacBook's T2 internal mic is very quiet on Linux: about -83 dBFS in silence, only ~-65 when
 shouting, with a constant DC offset on one channel. Harold captures float32, removes the DC and
-adds `--mic-gain` (default **24 dB**; env `HAROLD_MIC_GAIN`) before the voice detector and the model
-hear it. Use `--mic-gain 0` with a headset or USB mic. If speech doesn't reach the trigger, lower
-`--vad-margin` (default 8 dB above the noise floor); if room noise triggers it, raise it.
+adds `audio.mic_gain_db` (default **24 dB**; `--mic-gain` for one run) before the voice detector and the model
+hear it. Use `--mic-gain 0` with a headset or USB mic. With the energy detector, if speech doesn't
+reach the trigger, lower `--vad-margin` (default 8 dB above the noise floor); if room noise triggers
+it, raise it.
 
 ## Tools Harold has
 
@@ -219,7 +237,7 @@ also told the request came from speech and to say what it understood if it seems
 ## Known limits (prototype)
 
 - No interrupting Harold mid-reply (planned: an interrupt action in the UI → `response.cancel`).
-- Energy VAD: a loud room or keyboard can trigger it; raise `--vad-margin`.
+- Silero hears any voice as speech: a TV or someone else talking in the room opens a turn.
 - The delegated agent is read-only (see above): it can't write files or run commands yet.
 - English only for voice chat (model limit).
 - Harold's voice is the model's female voice: with tools offered, LFM3-Audio ignores the voice setting.

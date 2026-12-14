@@ -112,13 +112,28 @@ impl Default for AudioConfig {
     }
 }
 
-/// When your turn starts and ends (energy-based voice detection with an adaptive noise floor).
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum VadEngine {
+    /// Silero VAD, a small neural network: tells speech from other sounds. Needs `silero_model`.
+    Silero,
+    /// Loudness above an adaptive noise floor: no model, but noise can trigger it.
+    Energy,
+}
+
+/// When your turn starts and ends.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct VadConfig {
-    /// How far above the noise floor counts as speech, in dB. Raise it if room noise triggers Harold.
+    pub engine: VadEngine,
+    /// Silero VAD ONNX model (v5), from
+    /// https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx
+    pub silero_model: Option<String>,
+    /// Silero: speech probability that opens a turn (0..1). While you talk, the bar is 0.15 lower.
+    pub threshold: f64,
+    /// Energy: how far above the noise floor counts as speech, in dB.
     pub margin_db: f64,
-    /// Never trigger below this level (dBFS), even in a silent room.
+    /// Energy: never trigger below this level (dBFS), even in a silent room.
     pub min_db: f64,
     /// Speech needed before a turn opens, in ms (filters clicks and coughs).
     pub start_ms: u32,
@@ -130,7 +145,16 @@ pub struct VadConfig {
 
 impl Default for VadConfig {
     fn default() -> Self {
-        Self { margin_db: 8.0, min_db: -48.0, start_ms: 200, end_ms: 800, preroll_ms: 300 }
+        Self {
+            engine: VadEngine::Silero,
+            silero_model: None,
+            threshold: 0.5,
+            margin_db: 8.0,
+            min_db: -48.0,
+            start_ms: 200,
+            end_ms: 800,
+            preroll_ms: 300,
+        }
     }
 }
 

@@ -81,10 +81,13 @@
     "vad": {
       "default": {
         "end_ms": 800,
+        "engine": "silero",
         "margin_db": 8.0,
         "min_db": -48.0,
         "preroll_ms": 300,
-        "start_ms": 200
+        "silero_model": null,
+        "start_ms": 200,
+        "threshold": 0.5
       },
       "allOf": [
         {
@@ -305,7 +308,7 @@
       "additionalProperties": false
     },
     "VadConfig": {
-      "description": "When your turn starts and ends (energy-based voice detection with an adaptive noise floor).",
+      "description": "When your turn starts and ends.",
       "type": "object",
       "properties": {
         "end_ms": {
@@ -315,14 +318,22 @@
           "format": "uint32",
           "minimum": 0.0
         },
+        "engine": {
+          "default": "silero",
+          "allOf": [
+            {
+              "$ref": "#/definitions/VadEngine"
+            }
+          ]
+        },
         "margin_db": {
-          "description": "How far above the noise floor counts as speech, in dB. Raise it if room noise triggers Harold.",
+          "description": "Energy: how far above the noise floor counts as speech, in dB.",
           "default": 8.0,
           "type": "number",
           "format": "double"
         },
         "min_db": {
-          "description": "Never trigger below this level (dBFS), even in a silent room.",
+          "description": "Energy: never trigger below this level (dBFS), even in a silent room.",
           "default": -48.0,
           "type": "number",
           "format": "double"
@@ -334,15 +345,47 @@
           "format": "uint32",
           "minimum": 0.0
         },
+        "silero_model": {
+          "description": "Silero VAD ONNX model (v5), from https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "start_ms": {
           "description": "Speech needed before a turn opens, in ms (filters clicks and coughs).",
           "default": 200,
           "type": "integer",
           "format": "uint32",
           "minimum": 0.0
+        },
+        "threshold": {
+          "description": "Silero: speech probability that opens a turn (0..1). While you talk, the bar is 0.15 lower.",
+          "default": 0.5,
+          "type": "number",
+          "format": "double"
         }
       },
       "additionalProperties": false
+    },
+    "VadEngine": {
+      "oneOf": [
+        {
+          "description": "Silero VAD, a small neural network: tells speech from other sounds. Needs `silero_model`.",
+          "type": "string",
+          "enum": [
+            "silero"
+          ]
+        },
+        {
+          "description": "Loudness above an adaptive noise floor: no model, but noise can trigger it.",
+          "type": "string",
+          "enum": [
+            "energy"
+          ]
+        }
+      ]
     }
   }
 }

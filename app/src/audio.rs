@@ -10,6 +10,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use tokio::sync::mpsc;
 
 pub use crate::config::VadConfig;
+use crate::config::{expand, VadEngine};
+use crate::silero::{Silero, SileroModel};
 use crate::ui::{level_from_db, UiState};
 
 pub const MIC_RATE: u32 = 16000; // LFM3-Audio's encoder rate, so the server doesn't need to resample
@@ -310,12 +312,29 @@ pub enum VadEvent {
     End,
 }
 
-/// Energy VAD with an adaptive noise floor.
+/// Load the Silero model if the config uses it.
+pub fn load_vad_model(cfg: &VadConfig) -> Result<Option<SileroModel>> {
+    match cfg.engine {
+        VadEngine::Energy => Ok(None),
+        VadEngine::Silero => {
+            let path = cfg.silero_model.as_deref().ok_or_else(|| {
+                anyhow!("set vad.silero_model in the config (or vad.engine = \"energy\"); see README.md")
+            })?;
+            Ok(Some(SileroModel::load(&expand(path))?))
+        }
+    }
+}
+
+/// Turn detection: per 20 ms frame, is this speech? Silero decides when it's loaded, else loudness
+/// above an adaptive noise floor. Either way a turn opens after `start_ms` of speech and closes
+/// after `end_ms` of non-speech. The noise floor is tracked in both modes (for --mic-check).
 pub struct Vad {
     pub cfg: VadConfig,
+    silero: Option<Silero>,
     pub floor_db: f32,
     pub speaking: bool,
     pub level_db: f32,
+    pub prob: f32, // Silero's speech probability for the latest chunk
     voiced: u32,
     silent: u32,
     pre: VecDeque<Frame>,
@@ -323,12 +342,26 @@ pub struct Vad {
 }
 
 impl Vad {
-    pub fn new(cfg: VadConfig) -> Self {
+    pub fn new(cfg: VadConfig, silero: Option<SileroModel>) -> Self {
         let n_pre = ((cfg.preroll_ms + cfg.start_ms) / FRAME_MS) as usize;
-        Self { cfg, floor_db: -60.0, speaking: false, level_db: -100.0, voiced: 0, silent: 0, pre: VecDeque::new(), n_pre }
+        Self {
+            cfg,
+            silero: silero.map(Silero::new),
+            floor_db: -60.0,
+            speaking: false,
+            level_db: -100.0,
+            prob: 0.0,
+            voiced: 0,
+            silent: 0,
+            pre: VecDeque::new(),
+            n_pre,
+        }
     }
 
     pub fn reset(&mut self) {
+        if let Some(s) = &mut self.silero {
+            s.reset();
+        }
         self.speaking = false;
         self.voiced = 0;
         self.silent = 0;
@@ -343,7 +376,18 @@ impl Vad {
     pub fn feed(&mut self, frame: Frame) -> VadEvent {
         let db = frame_db(&frame);
         self.level_db = db;
-        let voiced = db > self.trigger_db();
+        let voiced = match &mut self.silero {
+            Some(s) => {
+                if let Err(e) = s.push(&frame) {
+                    log::error!("silero: {e:#}");
+                }
+                self.prob = s.prob;
+                // hysteresis: easier to stay in a turn than to open one
+                let bar = if self.speaking { self.cfg.threshold - 0.15 } else { self.cfg.threshold };
+                s.prob as f64 >= bar
+            }
+            None => db > self.trigger_db(),
+        };
 
         if !self.speaking {
             // track the noise floor only while nobody talks: fast down, slow up
@@ -368,5 +412,76 @@ impl Vad {
             return VadEvent::End;
         }
         VadEvent::Speech(frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Silero model from the repo's models/ folder; tests that need it skip without it.
+    fn silero() -> Option<SileroModel> {
+        let p = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../models/silero_vad.onnx"));
+        p.exists().then(|| SileroModel::load(p).unwrap())
+    }
+
+    /// Does `audio` (16 kHz), after a second of near-silence, open a turn?
+    fn opens_turn(vad: &mut Vad, audio: &[i16]) -> bool {
+        let mut seed = 1u32;
+        let mut quiet = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 16) % 7) as i16 - 3
+        };
+        let mut all: Vec<i16> = (0..MIC_RATE).map(|_| quiet()).collect();
+        all.extend_from_slice(audio);
+        all.chunks_exact(FRAME_SAMPLES).any(|f| matches!(vad.feed(f.to_vec()), VadEvent::Start(_)))
+    }
+
+    fn noise(secs: f32, amp: f32) -> Vec<i16> {
+        let mut seed = 7u32;
+        (0..(secs * MIC_RATE as f32) as usize)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 2.0 * amp * 32767.0) as i16
+            })
+            .collect()
+    }
+
+    fn tone(secs: f32, hz: f32, amp: f32) -> Vec<i16> {
+        (0..(secs * MIC_RATE as f32) as usize)
+            .map(|i| ((i as f32 * hz * std::f32::consts::TAU / MIC_RATE as f32).sin() * amp * 32767.0) as i16)
+            .collect()
+    }
+
+    /// Typing: a short loud click every 70 ms.
+    fn clicks(secs: f32) -> Vec<i16> {
+        let n = noise(secs, 0.6);
+        n.iter().enumerate().map(|(i, &s)| if i % 1120 < 80 { s } else { s / 200 }).collect()
+    }
+
+    fn speech() -> Option<Vec<i16>> {
+        let dir = crate::config::home().join(".cache/harold/phrases/male");
+        let f = std::fs::read_dir(dir).ok()?.flatten().find(|e| e.path().extension().is_some_and(|x| x == "wav"))?;
+        let (pcm, rate) = crate::wav::read(&f.path()).ok()?;
+        Some(crate::wav::resample(&pcm, rate, MIC_RATE))
+    }
+
+    #[test]
+    fn silero_ignores_noise_that_triggers_energy() {
+        let Some(model) = silero() else { return eprintln!("skipped: no models/silero_vad.onnx") };
+        let cfg = VadConfig::default();
+        let cases: [(&str, Vec<i16>); 3] =
+            [("white noise", noise(1.5, 0.05)), ("440 Hz tone", tone(1.5, 440.0, 0.1)), ("typing", clicks(2.0))];
+        for (name, audio) in &cases {
+            let energy = opens_turn(&mut Vad::new(cfg.clone(), None), audio);
+            let silero = opens_turn(&mut Vad::new(cfg.clone(), Some(model.clone())), audio);
+            eprintln!("{name:12} energy opens a turn: {energy:5}  silero: {silero}");
+            assert!(!silero, "silero opened a turn on {name}");
+        }
+        if let Some(sp) = speech() {
+            assert!(opens_turn(&mut Vad::new(cfg.clone(), Some(model.clone())), &sp), "silero missed speech");
+            assert!(opens_turn(&mut Vad::new(cfg, None), &sp), "energy missed speech");
+            eprintln!("speech       both open a turn");
+        }
     }
 }

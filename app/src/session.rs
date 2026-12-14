@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::{self, Finished, TaskManager};
 use crate::audio::{Frame, Mic, Speaker, Vad, VadConfig, VadEvent, MIC_RATE};
+use crate::silero::SileroModel;
 use crate::realtime::{decode_audio, Events, Realtime};
 use crate::transcriber::{asks_to_cancel, Transcriber};
 use crate::ui::{Mode, UiState};
@@ -157,6 +158,7 @@ pub struct Config {
     pub voice: bool, // mic input
     pub speak: bool, // audio output
     pub vad: VadConfig,
+    pub silero: Option<SileroModel>, // loaded when vad.engine is silero
     pub start_paused: bool,
     pub echo: bool,                  // print the conversation to stdout
     pub log_dir: Option<PathBuf>,    // conversation log; None: don't log
@@ -262,7 +264,7 @@ impl Harold {
     #[allow(clippy::too_many_arguments)]
     pub fn new(rt: Realtime, cfg: Config, tasks: TaskManager, speaker: Option<Speaker>, mic: Option<Mic>,
                transcriber: Option<Transcriber>, ui: Arc<UiState>, observer: Option<mpsc::UnboundedSender<Observed>>) -> Self {
-        let vad = Vad::new(cfg.vad);
+        let vad = Vad::new(cfg.vad.clone(), cfg.silero.clone());
         Self {
             rt, cfg, tasks, speaker, mic, transcriber, vad, ui, observer,
             active: false,

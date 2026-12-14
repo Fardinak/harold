@@ -20,7 +20,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::{Agent, TaskManager};
 use crate::audio::{Speaker, FRAME_SAMPLES, MIC_RATE};
-use crate::config::{expand, Config, Device};
+use crate::config::{expand, Config, Device, VadEngine};
+use crate::silero::SileroModel;
 use crate::realtime::Realtime;
 use crate::session::{self, Control, Harold, Kind, Observed};
 use crate::transcriber::Transcriber;
@@ -67,6 +68,12 @@ pub struct BenchArgs {
     /// Don't run the transcription session
     #[arg(long)]
     no_transcript: bool,
+    /// Turn detection: silero or energy (default: the config's)
+    #[arg(long, value_parser = ["silero", "energy"])]
+    vad: Option<String>,
+    /// Silence that ends a turn, in ms (default: the config's)
+    #[arg(long)]
+    vad_end_ms: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -129,6 +136,9 @@ struct TurnResult {
     calls: Vec<String>,   // the same with their arguments
     cancelled: Option<String>, // the request that got stopped
     heard: Option<String>, // the transcript
+    /// From the end of the spoken phrase to Harold's first audio: what you wait for
+    response_s: Option<f32>,
+    /// From the VAD closing the turn to Harold's first audio (excludes the end-of-turn wait)
     first_audio_s: Option<f32>,
     speed: Option<f32>,
     reply: String,
@@ -141,6 +151,8 @@ struct Summary {
     turns: usize,
     passed: usize,
     rescued: usize,
+    response_median_s: Option<f32>,
+    response_p90_s: Option<f32>,
     first_audio_median_s: Option<f32>,
     first_audio_p90_s: Option<f32>,
     speed_median: Option<f32>,
@@ -153,6 +165,8 @@ struct Results {
     model: String,
     server_args: Vec<String>,
     voice: String,
+    vad: String,
+    vad_end_ms: u32,
     summary: Summary,
     turns: Vec<TurnResult>,
 }
@@ -194,8 +208,15 @@ async fn phrase(text: &str, voice: &str, model: &Path, mmproj: &Path) -> Result<
     Ok(wav::resample(&pcm, rate, MIC_RATE))
 }
 
+/// Audio waiting to be "spoken", and when the last of it went out.
+#[derive(Default)]
+struct Feed {
+    samples: VecDeque<i16>,
+    drained_at: Option<Instant>,
+}
+
 /// Feeds the virtual mic in real time: queued speech, else near-silence (a real mic is never 0).
-fn spawn_feeder(queue: Arc<Mutex<VecDeque<i16>>>, tx: mpsc::Sender<Vec<i16>>) -> tokio::task::JoinHandle<()> {
+fn spawn_feeder(queue: Arc<Mutex<Feed>>, tx: mpsc::Sender<Vec<i16>>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
@@ -204,14 +225,19 @@ fn spawn_feeder(queue: Arc<Mutex<VecDeque<i16>>>, tx: mpsc::Sender<Vec<i16>>) ->
             tick.tick().await;
             let frame: Vec<i16> = {
                 let mut q = queue.lock().unwrap();
-                (0..FRAME_SAMPLES)
+                let had_speech = !q.samples.is_empty();
+                let frame = (0..FRAME_SAMPLES)
                     .map(|_| {
-                        q.pop_front().unwrap_or_else(|| {
+                        q.samples.pop_front().unwrap_or_else(|| {
                             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                             ((seed >> 16) % 7) as i16 - 3
                         })
                     })
-                    .collect()
+                    .collect();
+                if had_speech && q.samples.is_empty() {
+                    q.drained_at = Some(Instant::now());
+                }
+                frame
             };
             if tx.send(frame).await.is_err() {
                 return;
@@ -240,7 +266,14 @@ fn strip_tool_calls(s: &str) -> String {
     }
 }
 
-pub async fn run(cfg: Config, a: BenchArgs) -> Result<()> {
+pub async fn run(mut cfg: Config, a: BenchArgs) -> Result<()> {
+    if let Some(v) = &a.vad {
+        cfg.vad.engine = if v == "energy" { VadEngine::Energy } else { VadEngine::Silero };
+    }
+    if let Some(ms) = a.vad_end_ms {
+        cfg.vad.end_ms = ms;
+    }
+    let silero = crate::audio::load_vad_model(&cfg.vad)?;
     let scenarios: Scenarios = match &a.scenarios {
         Some(p) => toml::from_str(&std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?)
             .with_context(|| format!("parsing {}", p.display()))?,
@@ -296,7 +329,7 @@ pub async fn run(cfg: Config, a: BenchArgs) -> Result<()> {
     let mut model_name = String::new();
     for (c, phrases) in conversations.iter().zip(audio) {
         println!("\n{}", c.name);
-        match conversation(&cfg, &server_cfg.url, &scenarios.defaults, c, phrases, &a, &out_dir, &mut model_name).await {
+        match conversation(&cfg, silero.clone(), &server_cfg.url, &scenarios.defaults, c, phrases, &a, &out_dir, &mut model_name).await {
             Ok(mut r) => results.append(&mut r),
             Err(e) => println!("  ✗ {e:#}"),
         }
@@ -305,19 +338,23 @@ pub async fn run(cfg: Config, a: BenchArgs) -> Result<()> {
     server.stop().await;
 
     let mut fa: Vec<f32> = results.iter().filter_map(|r| r.first_audio_s).collect();
+    let mut rs: Vec<f32> = results.iter().filter_map(|r| r.response_s).collect();
     let mut sp: Vec<f32> = results.iter().filter_map(|r| r.speed).collect();
     let summary = Summary {
         turns: results.len(),
         passed: results.iter().filter(|r| r.pass).count(),
         rescued: results.iter().filter(|r| r.rescued).count(),
+        response_median_s: median(&mut rs),
+        response_p90_s: percentile(&mut rs, 0.9),
         first_audio_median_s: median(&mut fa),
         first_audio_p90_s: percentile(&mut fa, 0.9),
         speed_median: median(&mut sp),
     };
     let f = |v: Option<f32>, unit: &str| v.map(|x| format!("{x:.2}{unit}")).unwrap_or_else(|| "–".into());
     println!(
-        "\n{}/{} turns as expected ({} only after a forced call) · first audio median {} p90 {} · speed median {}",
+        "\n{}/{} turns as expected ({} only after a forced call) · response median {} p90 {} · first audio after the turn closed median {} p90 {} · speed median {}",
         summary.passed, summary.turns, summary.rescued,
+        f(summary.response_median_s, "s"), f(summary.response_p90_s, "s"),
         f(summary.first_audio_median_s, "s"), f(summary.first_audio_p90_s, "s"), f(summary.speed_median, "x"),
     );
     let res = Results {
@@ -326,6 +363,8 @@ pub async fn run(cfg: Config, a: BenchArgs) -> Result<()> {
         model: model_name,
         server_args: server_cfg.extra_args.clone(),
         voice: a.voice.clone(),
+        vad: format!("{:?}", cfg.vad.engine).to_lowercase(),
+        vad_end_ms: cfg.vad.end_ms,
         summary,
         turns: results,
     };
@@ -336,7 +375,7 @@ pub async fn run(cfg: Config, a: BenchArgs) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn conversation(cfg: &Config, url: &str, defaults: &Defaults, c: &Conversation, phrases: Vec<Vec<i16>>,
+async fn conversation(cfg: &Config, silero: Option<SileroModel>, url: &str, defaults: &Defaults, c: &Conversation, phrases: Vec<Vec<i16>>,
                       a: &BenchArgs, out_dir: &Path, model_name: &mut String) -> Result<Vec<TurnResult>> {
     let (rt, events) = Realtime::connect(url).await?;
     *model_name = rt.session["model"].as_str().unwrap_or("?").to_string();
@@ -362,12 +401,12 @@ async fn conversation(cfg: &Config, url: &str, defaults: &Defaults, c: &Conversa
     let (tasks, finished) = TaskManager::new(agent, Duration::from_secs(600));
     let harold = Harold::new(
         rt,
-        session::Config { voice: true, speak: true, vad: cfg.vad, start_paused: false, echo: false, log_dir: None },
+        session::Config { voice: true, speak: true, vad: cfg.vad.clone(), silero, start_paused: false, echo: false, log_dir: None },
         tasks, Some(speaker.clone()), None, transcriber, ui, Some(obs_tx),
     );
     let inputs = session::Inputs { events, mic: Some(mic_rx), text: None, transcripts, finished, control: ctl_rx };
     let session = tokio::spawn(harold.run(inputs));
-    let queue = Arc::new(Mutex::new(VecDeque::new()));
+    let queue = Arc::new(Mutex::new(Feed::default()));
     let feeder = spawn_feeder(queue.clone(), mic_tx);
 
     let status = || async {
@@ -381,7 +420,11 @@ async fn conversation(cfg: &Config, url: &str, defaults: &Defaults, c: &Conversa
     for (i, (turn, pcm)) in c.turns.iter().zip(phrases).enumerate() {
         let spoken = Duration::from_secs_f32(pcm.len() as f32 / MIC_RATE as f32);
         speaker.take_recording();
-        queue.lock().unwrap().extend(pcm);
+        {
+            let mut q = queue.lock().unwrap();
+            q.samples.extend(pcm);
+            q.drained_at = None;
+        }
         let mut obs: Vec<Observed> = Vec::new();
         let mut error = None;
 
@@ -430,12 +473,13 @@ async fn conversation(cfg: &Config, url: &str, defaults: &Defaults, c: &Conversa
             }
         }
 
-        let r = score(c, turn, turn_end, &obs, error);
+        let speech_end = queue.lock().unwrap().drained_at;
+        let r = score(c, turn, speech_end, turn_end, &obs, error);
         let mark = if r.pass { if r.rescued { "✓*" } else { "✓ " } } else { "✗ " };
         let tools = if r.tools.is_empty() { "–".into() } else { r.tools.join(", ") };
-        let fa = r.first_audio_s.map(|x| format!("{x:.2}s")).unwrap_or_else(|| "–".into());
+        let fa = r.response_s.map(|x| format!("{x:.2}s")).unwrap_or_else(|| "–".into());
         let sp = r.speed.map(|x| format!("{x:.2}x")).unwrap_or_else(|| "–".into());
-        println!("  {mark} \"{}\"  expect {:?}, got {tools}{}  · first audio {fa} · speed {sp}",
+        println!("  {mark} \"{}\"  expect {:?}, got {tools}{}  · response {fa} · speed {sp}",
                  turn.say, turn.expect, if r.cancelled.is_some() { " (cancelled)" } else { "" });
         if let Some(h) = &r.heard {
             println!("       heard: \"{h}\"");
@@ -460,7 +504,8 @@ async fn conversation(cfg: &Config, url: &str, defaults: &Defaults, c: &Conversa
     Ok(out)
 }
 
-fn score(c: &Conversation, turn: &Turn, turn_end: Option<Instant>, obs: &[Observed], error: Option<String>) -> TurnResult {
+fn score(c: &Conversation, turn: &Turn, speech_end: Option<Instant>, turn_end: Option<Instant>, obs: &[Observed],
+         error: Option<String>) -> TurnResult {
     let mut tools = Vec::new();
     let mut calls = Vec::new();
     let mut forced_tools = Vec::new();
@@ -534,6 +579,7 @@ fn score(c: &Conversation, turn: &Turn, turn_end: Option<Instant>, obs: &[Observ
         calls,
         cancelled,
         heard,
+        response_s: first_audio.zip(speech_end).map(|(f, e)| (f - e).as_secs_f32()),
         first_audio_s: first_audio.zip(turn_end).map(|(f, e)| (f - e).as_secs_f32()),
         speed,
         reply: reply.join(" "),

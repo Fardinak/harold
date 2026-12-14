@@ -11,6 +11,7 @@ mod overlay;
 mod realtime;
 mod server;
 mod session;
+mod silero;
 mod transcriber;
 mod ui;
 mod wav;
@@ -122,7 +123,10 @@ struct RunArgs {
     /// Seconds of reply audio to queue before playing
     #[arg(long)]
     prebuffer: Option<f64>,
-    /// dB above the noise floor that counts as speech
+    /// Turn detection: silero or energy
+    #[arg(long, value_parser = ["silero", "energy"])]
+    vad: Option<String>,
+    /// dB above the noise floor that counts as speech (energy VAD)
     #[arg(long)]
     vad_margin: Option<f64>,
     /// Silence that ends your turn, in ms
@@ -180,6 +184,9 @@ impl RunArgs {
         }
         if let Some(v) = self.prebuffer {
             c.audio.prebuffer_s = v;
+        }
+        if let Some(v) = &self.vad {
+            c.vad.engine = if v == "energy" { config::VadEngine::Energy } else { config::VadEngine::Silero };
         }
         if let Some(v) = self.vad_margin {
             c.vad.margin_db = v;
@@ -333,7 +340,8 @@ async fn converse(cfg: &Config, text: bool, ui: Arc<UiState>, ctl_rx: mpsc::Rece
         session::Config {
             voice,
             speak: cfg.audio.speak,
-            vad: cfg.vad,
+            vad: cfg.vad.clone(),
+            silero: audio::load_vad_model(&cfg.vad)?,
             start_paused: cfg.start_paused,
             echo: true,
             log_dir: Some(cfg.log_dir()),
@@ -357,7 +365,8 @@ async fn mic_check(cfg: &Config, ui: Arc<UiState>) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(500);
     let mic = Mic::new(cfg.audio.input_device.clone(), cfg.audio.mic_gain_db as f32, tx, ui);
     mic.set_open(true)?;
-    let mut vad = Vad::new(cfg.vad);
+    let mut vad = Vad::new(cfg.vad.clone(), audio::load_vad_model(&cfg.vad)?);
+    let silero = cfg.vad.engine == config::VadEngine::Silero;
     println!("Talk and watch the bar. Speech should rise well above 'floor'; Ctrl+C to stop.");
     let mut n = 0u32;
     let mut out = std::io::stdout();
@@ -377,7 +386,12 @@ async fn mic_check(cfg: &Config, ui: Arc<UiState>) -> Result<()> {
                     let state = if vad.speaking { "SPEECH" } else { "      " };
                     let clipped = mic.clipped.load(std::sync::atomic::Ordering::Relaxed);
                     let clip = if clipped > 0 { format!(" CLIPPING x{clipped}") } else { String::new() };
-                    print!("\r{level:6.1} dB  floor {:6.1}  trigger >{:6.1}  {state} {bar:<45}{clip}", vad.floor_db, vad.trigger_db());
+                    if silero {
+                        let pbar = "█".repeat((vad.prob * 20.0) as usize);
+                        print!("\r{level:6.1} dB  speech {:4.2} {pbar:<20}  {state} {bar:<45}{clip}", vad.prob);
+                    } else {
+                        print!("\r{level:6.1} dB  floor {:6.1}  trigger >{:6.1}  {state} {bar:<45}{clip}", vad.floor_db, vad.trigger_db());
+                    }
                     let _ = out.flush();
                 }
             }
