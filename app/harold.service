@@ -1,0 +1,17 @@
+# Harold as a systemd user service, started with the graphical session.
+# Install: see README.md (Service). Logs: journalctl --user -u harold -f
+[Unit]
+Description=Harold voice assistant
+Documentation=file:///home/fardin/Projects/harold/README.md
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service wireplumber.service
+Requisite=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/harold run
+Restart=on-failure
+RestartSec=5
+# llama-server runs as Harold's child, in the same cgroup: stopping the service stops it too
+
+[Install]
+WantedBy=graphical-session.target

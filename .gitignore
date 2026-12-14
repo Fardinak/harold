@@ -1,5 +1,4 @@
 models/
-.venv/
-__pycache__/
-*.wav
 logs/
+*.wav
+target/

@@ -1,0 +1,45 @@
+# Harold benchmark scenarios (`harold bench`, or `harold bench --scenarios FILE`).
+#
+# Each conversation is a fresh session. Its turns are synthesized with llama-tts, then fed to
+# Harold as if spoken into the mic, one after another. `expect` is what Harold should do:
+#   none            just talk (no tool call)
+#   look_into       hand the request to the agent
+#   check_progress  report on running requests
+#   never_mind      call never_mind
+#   cancel          stop a running request by any route (never_mind, or Harold's own
+#                   "I've stopped…", or "never mind" caught in the transcript)
+#
+# The agent is a stand-in: it answers `agent_answer` after `agent_delay_s` seconds.
+# With `wait_for_answers`, the next turn waits until the answers have been spoken.
+
+[defaults]
+agent_delay_s = 3.0
+agent_answer = "It's done. Everything you asked about checks out fine."
+wait_for_answers = true
+
+[[conversation]]
+name = "small talk"
+turns = [
+  { say = "Hi Harold, tell me a little about yourself.", expect = "none" },
+  { say = "Thanks, that's all for now.", expect = "none" },
+]
+
+[[conversation]]
+name = "look ups"
+turns = [
+  { say = "What time is it right now?", expect = "look_into" },
+  { say = "What is the origin of the name France?", expect = "look_into" },
+  { say = "What's the weather going to be like in Berlin tomorrow?", expect = "look_into" },
+  { say = "Find the biggest files in my Downloads folder.", expect = "look_into" },
+]
+
+[[conversation]]
+name = "progress and cancel"
+agent_delay_s = 120.0
+wait_for_answers = false
+turns = [
+  { say = "Can you find out who won the last football world cup?", expect = "look_into" },
+  { say = "How are you getting on with that?", expect = "check_progress" },
+  { say = "How are my tasks going?", expect = "check_progress" },
+  { say = "Never mind, forget about it.", expect = "cancel" },
+]

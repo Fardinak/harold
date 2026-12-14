@@ -1,0 +1,390 @@
+//! harold — a local live-voice assistant. `harold` (or `harold run`) starts him: the model server
+//! if needed, the mic and speaker, the floating overlay and the control socket. The other
+//! subcommands talk to a running Harold through that socket, benchmark him, or show the config.
+
+mod agent;
+mod audio;
+mod bench;
+mod config;
+mod ipc;
+mod overlay;
+mod realtime;
+mod server;
+mod session;
+mod transcriber;
+mod ui;
+mod wav;
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use tokio::io::AsyncBufReadExt;
+use tokio::sync::mpsc;
+
+use crate::audio::{Mic, Speaker, Vad, VadEvent};
+use crate::config::{Config, Device, OverlayStyle};
+use crate::ui::UiState;
+
+#[derive(Parser, Debug)]
+#[command(name = "harold", about = "A local live-voice assistant for your agent.", args_conflicts_with_subcommands = true)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+    #[command(flatten)]
+    run: RunArgs,
+    /// Config file (default: ~/.config/harold/config.toml)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    /// Log protocol events
+    #[arg(short, long, global = true)]
+    verbose: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Start Harold (the default)
+    Run(RunArgs),
+    /// Pause Harold if he's active, wake him if he's paused
+    Toggle,
+    /// Stop listening and talking (the mic is closed); answers wait until resumed
+    Pause,
+    /// Start listening again
+    Resume,
+    /// Show what a running Harold is doing
+    Status,
+    /// Have Harold tell you something
+    Notify {
+        /// What to tell you
+        text: String,
+        /// Who it's from, e.g. "calendar"
+        #[arg(long)]
+        source: Option<String>,
+        /// Speak it even while Harold is paused
+        #[arg(long)]
+        urgent: bool,
+    },
+    /// Benchmark Harold with synthesized speech
+    Bench(bench::BenchArgs),
+    /// Show the config's location, the effective config, or its JSON Schema
+    Config {
+        #[command(subcommand)]
+        what: ConfigCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ConfigCmd {
+    /// Where the config file is read from
+    Path,
+    /// The effective config (file plus defaults), as TOML
+    Show,
+    /// The JSON Schema for the config file
+    Schema,
+}
+
+/// Flags for running Harold; each overrides the config file.
+#[derive(clap::Args, Debug, Default)]
+struct RunArgs {
+    /// Type instead of talking (good for testing tools)
+    #[arg(long)]
+    text: bool,
+    /// Text replies only, no audio output
+    #[arg(long)]
+    no_speak: bool,
+    /// Don't transcribe what you say
+    #[arg(long)]
+    no_transcript: bool,
+    /// Start paused
+    #[arg(long, conflicts_with = "active")]
+    paused: bool,
+    /// Start active (overrides start_paused in the config)
+    #[arg(long)]
+    active: bool,
+    /// Floating animation: waves, orb or none
+    #[arg(long, value_parser = ["waves", "orb", "none"])]
+    overlay: Option<String>,
+    /// Realtime endpoint
+    #[arg(long)]
+    url: Option<String>,
+    /// Only use a running server, don't start one
+    #[arg(long)]
+    no_server: bool,
+    /// Start the server on the iGPU
+    #[arg(long)]
+    gpu: bool,
+    /// Agent command: gets the request on stdin, prints the answer
+    #[arg(long)]
+    agent_cmd: Option<String>,
+    /// Seconds of reply audio to queue before playing
+    #[arg(long)]
+    prebuffer: Option<f64>,
+    /// dB above the noise floor that counts as speech
+    #[arg(long)]
+    vad_margin: Option<f64>,
+    /// Silence that ends your turn, in ms
+    #[arg(long)]
+    vad_end_ms: Option<u32>,
+    /// dB of boost on the mic
+    #[arg(long, allow_negative_numbers = true)]
+    mic_gain: Option<f64>,
+    /// Input device (part of its name)
+    #[arg(long)]
+    input_device: Option<String>,
+    /// Output device (part of its name)
+    #[arg(long)]
+    output_device: Option<String>,
+    /// List audio devices
+    #[arg(long)]
+    list_devices: bool,
+    /// Live mic level and what the voice detector does; no server needed
+    #[arg(long)]
+    mic_check: bool,
+}
+
+impl RunArgs {
+    fn apply(&self, c: &mut Config) -> Result<()> {
+        if self.no_speak {
+            c.audio.speak = false;
+        }
+        if self.no_transcript || self.text {
+            c.audio.transcribe = false;
+        }
+        if self.paused {
+            c.start_paused = true;
+        }
+        if self.active {
+            c.start_paused = false;
+        }
+        if let Some(o) = &self.overlay {
+            c.overlay.style = match o.as_str() {
+                "orb" => OverlayStyle::Orb,
+                "none" => OverlayStyle::None,
+                _ => OverlayStyle::Waves,
+            };
+        }
+        if let Some(u) = &self.url {
+            c.server.url = u.clone();
+        }
+        if self.no_server {
+            c.server.spawn = false;
+        }
+        if self.gpu {
+            c.server.device = Device::Gpu;
+        }
+        if let Some(a) = &self.agent_cmd {
+            c.agent.command = Some(agent::parse_cmd(a)?);
+        }
+        if let Some(v) = self.prebuffer {
+            c.audio.prebuffer_s = v;
+        }
+        if let Some(v) = self.vad_margin {
+            c.vad.margin_db = v;
+        }
+        if let Some(v) = self.vad_end_ms {
+            c.vad.end_ms = v;
+        }
+        if let Some(v) = self.mic_gain {
+            c.audio.mic_gain_db = v;
+        }
+        if let Some(v) = &self.input_device {
+            c.audio.input_device = Some(v.clone());
+        }
+        if let Some(v) = &self.output_device {
+            c.audio.output_device = Some(v.clone());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    env_logger::Builder::new()
+        .filter_level(log::LevelFilter::Warn)
+        .filter_module("wgpu_hal", log::LevelFilter::Error)
+        .filter_module("harold", if cli.verbose { log::LevelFilter::Debug } else { log::LevelFilter::Info })
+        .format_timestamp_secs()
+        .init();
+    if let Err(e) = dispatch(cli).await {
+        log::error!("{e:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn dispatch(cli: Cli) -> Result<()> {
+    if let Some(Cmd::Config { what: ConfigCmd::Schema }) = &cli.cmd {
+        println!("{}", Config::schema());
+        return Ok(());
+    }
+    if let Some(Cmd::Config { what: ConfigCmd::Path }) = &cli.cmd {
+        println!("{}", cli.config.clone().unwrap_or_else(Config::default_path).display());
+        return Ok(());
+    }
+    let mut cfg = Config::load(cli.config.as_deref())?;
+    let req = |r: ipc::Request| (r, cfg.socket_path());
+    let control = match cli.cmd {
+        None => return run(cfg, cli.run).await,
+        Some(Cmd::Run(args)) => return run(cfg, args).await,
+        Some(Cmd::Bench(args)) => return bench::run(cfg, args).await,
+        Some(Cmd::Config { .. }) => {
+            cfg.agent.command.get_or_insert_with(agent::default_agent_cmd);
+            print!("{}", toml::to_string_pretty(&cfg)?);
+            return Ok(());
+        }
+        Some(Cmd::Toggle) => req(ipc::Request::Toggle),
+        Some(Cmd::Pause) => req(ipc::Request::Pause),
+        Some(Cmd::Resume) => req(ipc::Request::Resume),
+        Some(Cmd::Status) => req(ipc::Request::Status),
+        Some(Cmd::Notify { text, source, urgent }) => req(ipc::Request::Notify { text, source, urgent }),
+    };
+    let (r, path) = control;
+    let st = ipc::request(&path, &r).await?;
+    match r {
+        ipc::Request::Status => println!("{}", serde_json::to_string_pretty(&st)?),
+        ipc::Request::Notify { .. } => println!("Harold got it."),
+        _ => println!("Harold is {}.", if st["active"] == true { "active" } else { "paused" }),
+    }
+    Ok(())
+}
+
+async fn run(mut cfg: Config, a: RunArgs) -> Result<()> {
+    if a.list_devices {
+        return audio::list_devices();
+    }
+    a.apply(&mut cfg)?;
+    let ui = Arc::new(UiState::default());
+    if a.mic_check {
+        return mic_check(&cfg, ui).await;
+    }
+
+    // the socket first: it also makes sure only one Harold runs
+    let (listener, _socket_guard) = ipc::bind(&cfg.socket_path()).await?;
+    let (ctl_tx, ctl_rx) = mpsc::channel(16);
+    ipc::serve(listener, ctl_tx);
+
+    match cfg.overlay.style {
+        OverlayStyle::Waves => overlay::spawn(overlay::Style::Waves, ui.clone()),
+        OverlayStyle::Orb => overlay::spawn(overlay::Style::Orb, ui.clone()),
+        OverlayStyle::None => {}
+    }
+
+    let log_dir = cfg.log_dir();
+    let server = server::ensure(&cfg.server, &log_dir.join("llama-server.log")).await?;
+    let result = converse(&cfg, a.text, ui, ctl_rx).await;
+    server.stop().await;
+    result
+}
+
+async fn converse(cfg: &Config, text: bool, ui: Arc<UiState>, ctl_rx: mpsc::Receiver<session::Control>) -> Result<()> {
+    let (rt, events) = realtime::Realtime::connect(&cfg.server.url).await?;
+    log::info!("connected: model={} output_rate={}", rt.session["model"], rt.output_rate());
+
+    let voice = !text;
+    // the cpal output stream stays here, in this future: it isn't Send
+    let mut _out_stream = None;
+    let speaker = if cfg.audio.speak {
+        let (stream, spk) = Speaker::open(cfg.audio.output_device.as_deref(), rt.output_rate(), cfg.audio.prebuffer_s as f32, ui.clone())?;
+        _out_stream = Some(stream);
+        Some(spk)
+    } else {
+        None
+    };
+    let (mic, mic_rx) = if voice {
+        let (tx, rx) = mpsc::channel(500);
+        let mic = Mic::new(cfg.audio.input_device.clone(), cfg.audio.mic_gain_db as f32, tx, ui.clone());
+        // fail now rather than on the first toggle if there's no usable mic
+        mic.set_open(true)?;
+        mic.set_open(false)?;
+        (Some(mic), Some(rx))
+    } else {
+        (None, None)
+    };
+    let text_rx = if voice {
+        None
+    } else {
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                if tx.send(l).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Some(rx)
+    };
+    let (transcriber, transcripts) = if voice && cfg.audio.transcribe {
+        match transcriber::Transcriber::try_start(&cfg.server.url).await {
+            Some((t, ev)) => (Some(t), Some(ev)),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    let agent = agent::Agent::Command(cfg.agent.command.clone().unwrap_or_else(agent::default_agent_cmd));
+    let (tasks, finished) = agent::TaskManager::new(agent, Duration::from_secs(cfg.agent.timeout_s));
+    let harold = session::Harold::new(
+        rt,
+        session::Config {
+            voice,
+            speak: cfg.audio.speak,
+            vad: cfg.vad,
+            start_paused: cfg.start_paused,
+            echo: true,
+            log_dir: Some(cfg.log_dir()),
+        },
+        tasks, speaker, mic, transcriber, ui, None,
+    );
+    let inputs = session::Inputs { events, mic: mic_rx, text: text_rx, transcripts, finished, control: ctl_rx };
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        r = harold.run(inputs) => r,
+        _ = tokio::signal::ctrl_c() => {
+            println!();
+            Ok(())
+        }
+        _ = sigterm.recv() => Ok(()), // systemctl stop
+    }
+}
+
+/// Live meter: level, noise floor, and when the VAD would open/close your turn.
+async fn mic_check(cfg: &Config, ui: Arc<UiState>) -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(500);
+    let mic = Mic::new(cfg.audio.input_device.clone(), cfg.audio.mic_gain_db as f32, tx, ui);
+    mic.set_open(true)?;
+    let mut vad = Vad::new(cfg.vad);
+    println!("Talk and watch the bar. Speech should rise well above 'floor'; Ctrl+C to stop.");
+    let mut n = 0u32;
+    let mut out = std::io::stdout();
+    loop {
+        tokio::select! {
+            f = rx.recv() => {
+                let Some(f) = f else { return Ok(()) };
+                match vad.feed(f) {
+                    VadEvent::Start(_) => print!("\n▶ turn started\n"),
+                    VadEvent::End => print!("\n■ turn ended\n"),
+                    _ => {}
+                }
+                n += 1;
+                if n % 5 == 0 { // ~10 updates a second
+                    let level = vad.level_db;
+                    let bar = "█".repeat(((level + 90.0) / 2.0).max(0.0) as usize);
+                    let state = if vad.speaking { "SPEECH" } else { "      " };
+                    let clipped = mic.clipped.load(std::sync::atomic::Ordering::Relaxed);
+                    let clip = if clipped > 0 { format!(" CLIPPING x{clipped}") } else { String::new() };
+                    print!("\r{level:6.1} dB  floor {:6.1}  trigger >{:6.1}  {state} {bar:<45}{clip}", vad.floor_db, vad.trigger_db());
+                    let _ = out.flush();
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                println!();
+                return Ok(());
+            }
+        }
+    }
+}

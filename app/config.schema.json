@@ -1,0 +1,348 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Config",
+  "description": "Harold's configuration.",
+  "type": "object",
+  "properties": {
+    "agent": {
+      "default": {
+        "command": null,
+        "timeout_s": 600
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/AgentConfig"
+        }
+      ]
+    },
+    "audio": {
+      "default": {
+        "input_device": null,
+        "mic_gain_db": 24.0,
+        "output_device": null,
+        "prebuffer_s": 0.8,
+        "speak": true,
+        "transcribe": true
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/AudioConfig"
+        }
+      ]
+    },
+    "log_dir": {
+      "description": "Folder for the conversation log and llama-server's output. `~` is expanded.",
+      "default": "~/.local/state/harold",
+      "type": "string"
+    },
+    "overlay": {
+      "default": {
+        "style": "waves"
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/OverlayConfig"
+        }
+      ]
+    },
+    "server": {
+      "default": {
+        "binary": "llama-server",
+        "context": 16384,
+        "device": "cpu",
+        "extra_args": [],
+        "mmproj": null,
+        "model": null,
+        "slots": 2,
+        "spawn": true,
+        "url": "ws://127.0.0.1:8080/v1/realtime"
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/ServerConfig"
+        }
+      ]
+    },
+    "socket": {
+      "default": {
+        "path": null
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/SocketConfig"
+        }
+      ]
+    },
+    "start_paused": {
+      "description": "Start paused (mic closed, overlay hidden) until `harold toggle` or `harold resume`.",
+      "default": false,
+      "type": "boolean"
+    },
+    "vad": {
+      "default": {
+        "end_ms": 800,
+        "margin_db": 8.0,
+        "min_db": -48.0,
+        "preroll_ms": 300,
+        "start_ms": 200
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/VadConfig"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AgentConfig": {
+      "description": "The agent that does the real work behind `look_into`.",
+      "type": "object",
+      "properties": {
+        "command": {
+          "description": "Command that gets the request on stdin and prints a short spoken answer on stdout. Default: `claude -p --model haiku` with read-only tools (see app/src/agent.rs).",
+          "default": null,
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "timeout_s": {
+          "description": "Give up on a request after this many seconds.",
+          "default": 600,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "AudioConfig": {
+      "type": "object",
+      "properties": {
+        "input_device": {
+          "description": "Input device: part of its name (see `harold --list-devices`). Default: the system default.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mic_gain_db": {
+          "description": "Boost on the mic in dB. 24 suits the very quiet MacBook T2 internal mic; use ~0 for a headset.",
+          "default": 24.0,
+          "type": "number",
+          "format": "double"
+        },
+        "output_device": {
+          "description": "Output device: part of its name. Default: the system default.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prebuffer_s": {
+          "description": "Seconds of reply audio to queue before playing. Raise it if speech stutters.",
+          "default": 0.8,
+          "type": "number",
+          "format": "double"
+        },
+        "speak": {
+          "description": "Speak replies (false: text only).",
+          "default": true,
+          "type": "boolean"
+        },
+        "transcribe": {
+          "description": "Transcribe what you say, for the conversation log and \"never mind\" detection (needs 2 slots).",
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Device": {
+      "oneOf": [
+        {
+          "description": "Fastest on the i5-1038NG7 (~0.9x real time vs 0.44x on the Iris iGPU).",
+          "type": "string",
+          "enum": [
+            "cpu"
+          ]
+        },
+        {
+          "description": "Vulkan, all layers offloaded.",
+          "type": "string",
+          "enum": [
+            "gpu"
+          ]
+        }
+      ]
+    },
+    "OverlayConfig": {
+      "type": "object",
+      "properties": {
+        "style": {
+          "default": "waves",
+          "allOf": [
+            {
+              "$ref": "#/definitions/OverlayStyle"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "OverlayStyle": {
+      "oneOf": [
+        {
+          "description": "Glowing wavy lines, bottom centre.",
+          "type": "string",
+          "enum": [
+            "waves"
+          ]
+        },
+        {
+          "description": "A glowing orb, bottom right.",
+          "type": "string",
+          "enum": [
+            "orb"
+          ]
+        },
+        {
+          "description": "No overlay.",
+          "type": "string",
+          "enum": [
+            "none"
+          ]
+        }
+      ]
+    },
+    "ServerConfig": {
+      "description": "The model server: llama.cpp's `llama-server` with the realtime API.",
+      "type": "object",
+      "properties": {
+        "binary": {
+          "description": "The llama-server executable.",
+          "default": "llama-server",
+          "type": "string"
+        },
+        "context": {
+          "description": "Context size in tokens, shared by all slots.",
+          "default": 16384,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "device": {
+          "default": "cpu",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Device"
+            }
+          ]
+        },
+        "extra_args": {
+          "description": "Extra llama-server arguments, appended last.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "mmproj": {
+          "description": "Multimodal (audio) projector GGUF. `~` is expanded.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "Model GGUF (required when Harold starts the server). `~` is expanded.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "slots": {
+          "description": "Parallel slots: one for the conversation, one for transcribing what you say.",
+          "default": 2,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "spawn": {
+          "description": "Start llama-server when nothing is listening on `url`. If false, a running server is required.",
+          "default": true,
+          "type": "boolean"
+        },
+        "url": {
+          "description": "Realtime endpoint. If nothing listens on its host and port, Harold starts llama-server there.",
+          "default": "ws://127.0.0.1:8080/v1/realtime",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SocketConfig": {
+      "description": "The control socket other programs use to toggle Harold or have him tell you something.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "Default: `$XDG_RUNTIME_DIR/harold.sock`.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "VadConfig": {
+      "description": "When your turn starts and ends (energy-based voice detection with an adaptive noise floor).",
+      "type": "object",
+      "properties": {
+        "end_ms": {
+          "description": "Silence that ends your turn, in ms.",
+          "default": 800,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "margin_db": {
+          "description": "How far above the noise floor counts as speech, in dB. Raise it if room noise triggers Harold.",
+          "default": 8.0,
+          "type": "number",
+          "format": "double"
+        },
+        "min_db": {
+          "description": "Never trigger below this level (dBFS), even in a silent room.",
+          "default": -48.0,
+          "type": "number",
+          "format": "double"
+        },
+        "preroll_ms": {
+          "description": "Audio kept from before the trigger, in ms, so first syllables aren't cut.",
+          "default": 300,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "start_ms": {
+          "description": "Speech needed before a turn opens, in ms (filters clicks and coughs).",
+          "default": 200,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

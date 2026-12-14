@@ -29,27 +29,113 @@ curl -LO $B/LFM3-Audio-2B-Q4_K_M.gguf
 curl -LO $B/mmproj-LFM3-Audio-2B-Q8_0.gguf
 cd ..
 
-uv sync
+cd app && cargo build --release
 ```
 
 ## Run
 
+Harold is one program (`app/`): it starts `llama-server` itself (or uses one already on the
+configured port), talks, and shows a floating animation at the bottom of the screen while active.
+
 ```sh
-./serve.sh                 # terminal 1: model server (CPU); DEVICE=gpu ./serve.sh for the iGPU
-uv run harold              # terminal 2: talk
-uv run harold --text       # or type, with spoken replies
-uv run harold --text --no-speak   # text only, quickest way to check tool calling
+cd app && cargo build --release
+./target/release/harold                    # talk (same as `harold run`)
+./target/release/harold --text             # type, with spoken replies
+./target/release/harold --text --no-speak  # text only, quickest way to check tool calling
 ```
 
-Useful flags: `--prebuffer` (default 0.8 s; raise it if speech stutters, lower it for snappier
-replies), `--vad-margin`
-and `--vad-end-ms` to tune when your turn starts and ends, `-v` to log protocol events,
-`--agent-cmd "..."` (or `HAROLD_AGENT_CMD`) to swap the agent. The agent command gets the
-request on stdin and must print a short spoken answer on stdout.
+Flags override the config for one run: `--paused`/`--active`, `--prebuffer`, `--vad-margin`,
+`--vad-end-ms`, `--mic-gain`, `--agent-cmd "..."`, `--overlay waves|orb|none`, `--no-server`,
+`--gpu`, `-v` to log protocol events. `harold --help` lists them all.
+
+## Config
+
+`~/.config/harold/config.toml` (`harold config path`). Every key is optional; `harold config show`
+prints the effective config with all defaults. The schema is `app/config.schema.json`, generated
+with `harold config schema > app/config.schema.json` whenever `app/src/config.rs` changes; a
+`#:schema` line at the top of the config lets editors (Taplo / Even Better TOML) validate and
+complete it. The minimum is the model:
+
+```toml
+#:schema /home/fardin/Projects/harold/app/config.schema.json
+start_paused = true
+
+[server]
+model = "/home/fardin/Projects/harold/models/LFM3-Audio-2B-Q4_K_M.gguf"
+mmproj = "/home/fardin/Projects/harold/models/mmproj-LFM3-Audio-2B-Q8_0.gguf"
+```
+
+Logs (the conversation log and llama-server's output) go to `log_dir`, default
+`~/.local/state/harold`.
+
+## Service and shortcut
+
+Harold runs as a systemd user service, started with the graphical session, and starts paused: the
+mic is closed and nothing is drawn until you wake him.
+
+```sh
+ln -sfn "$PWD/app/target/release/harold" ~/.local/bin/harold
+cp app/harold.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now harold
+journalctl --user -u harold -f           # what he hears and says
+```
+
+After a rebuild, `systemctl --user restart harold` picks up the new binary. The service keeps the
+model loaded (about 1.2 GB) so waking him is instant.
+
+The shortcut, in `~/.config/hypr/custom/keybinds.lua`:
+
+```lua
+hl.bind("SUPER + Escape", hl.dsp.exec_cmd("/home/fardin/.local/bin/harold toggle"), { description = "Harold: toggle listening" })
+```
+
+**Paused** means: the mic is closed (the system's mic indicator goes out), the overlay fades out,
+and a reply in progress is cut off. Requests already handed to the agent keep running; their
+answers, and normal notifications, are spoken when you wake him. Urgent notifications are spoken
+right away, with the overlay showing only while he talks.
+
+## Control socket
+
+Other programs drive Harold through a Unix socket at `$XDG_RUNTIME_DIR/harold.sock` (mode 0600),
+one JSON object per line each way:
+
+```text
+{"cmd":"toggle"}   {"cmd":"pause"}   {"cmd":"resume"}   {"cmd":"status"}
+{"cmd":"notify","text":"Your build finished","source":"CI","urgent":false}
+→ {"ok":true,"status":{"active":true,"listening":false,"responding":false,"speaking":false,
+                       "pending_announcements":0,"running_tasks":[]}}
+→ {"ok":false,"error":"..."}
+```
+
+The CLI wraps it: `harold toggle|pause|resume|status` and
+`harold notify "Your build finished" --source CI [--urgent]`. A notification is phrased to the
+model as `[A message from CI: …] Tell the user about it briefly and naturally.`, so Harold says it
+in his own words. The socket also keeps a second Harold from starting.
+
+## Benchmark
+
+```sh
+harold bench                                   # the built-in scenarios (app/bench/default.toml)
+harold bench --label q8 --model other.gguf --mmproj other-mmproj.gguf
+harold bench --only "small talk" --save-replies
+harold bench --scenarios my.toml --server-arg --threads --server-arg 8
+```
+
+Test phrases are synthesized once with `llama-tts` (cached in `~/.cache/harold/phrases`, always
+with the configured LFM3 model so runs stay comparable) and fed through the real conversation loop
+as if spoken into the mic, in real time: same voice detection, rescue logic and transcription.
+Harold speaks into a virtual speaker and the agent is a stand-in with a fixed answer. The bench
+starts its own llama-server on port 8090, apart from the service's.
+
+Per turn it prints whether Harold did what the scenario expects (`✓*` = only after the forced
+follow-up call), the tools he called, what the transcript heard, what he said, the time from the
+end of your turn to his first audio, and his speech speed. Everything goes to
+`~/.local/state/harold/bench/<time>-<label>/results.json` (plus the reply audio with
+`--save-replies`), so runs with different models or settings can be compared.
 
 ## Transcripts and the conversation log
 
-The same model also transcribes what you say, in a second session (`serve.sh` runs `-np 2`; the
+The same model also transcribes what you say, in a second session (the server runs with `-np 2`; the
 weights are shared, only the context memory doubles). Your audio is held and transcribed **after**
 Harold has generated his reply: run alongside him it cost ~1 s before his first word or halved his
 speaking speed, run after him it costs nothing noticeable. The transcript shows as `👤 …` about
@@ -64,7 +150,7 @@ speaking speed, run after him it costs nothing noticeable. The transcript shows 
 ## Mic check
 
 ```sh
-uv run harold --mic-check            # live level meter + when your turn would start/end
+harold --mic-check            # live level meter + when your turn would start/end
 ```
 
 The MacBook's T2 internal mic is very quiet on Linux: about -83 dBFS in silence, only ~-65 when
@@ -72,16 +158,6 @@ shouting, with a constant DC offset on one channel. Harold captures float32, rem
 adds `--mic-gain` (default **24 dB**; env `HAROLD_MIC_GAIN`) before the voice detector and the model
 hear it. Use `--mic-gain 0` with a headset or USB mic. If speech doesn't reach the trigger, lower
 `--vad-margin` (default 8 dB above the noise floor); if room noise triggers it, raise it.
-
-## Benchmark without a mic
-
-```sh
-uv run scripts/bench.py --save-replies
-```
-
-Synthesizes test phrases with `llama-tts`, streams them to the server as if spoken, and prints
-time to first audio, generation speed (× real time) and which tool the model picked. Tool calls
-get canned results, so the real agent isn't called.
 
 ## Tools Harold has
 
@@ -112,16 +188,22 @@ jobs while talking to Harold.
 doesn't call the tool (2/5 with a long persona prompt, ~5/9 with the trained tool phrase). Two
 fixes got it to **9/9 on two runs in a row**:
 1. The system prompt ends with LFM3's trained phrase `Respond with function calls, and interleaved
-   text and audio.\n\nList of tools:` (see `INSTRUCTIONS` in `harold/session.py`).
+   text and audio.\n\nList of tools:` (see `INSTRUCTIONS` in `app/src/session.rs`).
 2. **Safety net:** if Harold's spoken reply promises an action ("I'll check…", "let me delegate…",
    or a refusal like "I can't provide…") but has no tool call, the client sends a silent follow-up
    with `tool_choice: "required"`, which forces the call. The model still has your audio in
    context, so it fills in the request correctly.
 
+**Rust benchmark baseline (2026-12-14, `harold bench --label baseline`, CPU):** 8/10 turns as
+expected; first audio median 0.40 s (p90 0.42 s); speech 1.29× real time. Every lookup (5/5) was
+only caught by the safety net: the model says "I'll look up…" and never calls `look_into` on its
+own. Both "how's it going?" turns failed: the model answered "the tool is still processing", which
+the safety net read as a promise and forced a duplicate `look_into` instead of `check_progress`.
+
 ## What the agent can do
 
 Delegated tasks run `claude -p --model haiku` from your home folder with only the tools in
-`AGENT_TOOLS` (`harold/agent.py`), pre-approved because nobody is there to click "allow" in `-p`
+`AGENT_TOOLS` (`app/src/agent.rs`), pre-approved because nobody is there to click "allow" in `-p`
 mode, and with `--strict-mcp-config` so your own MCP servers aren't loaded.
 
 | Tool | Use |

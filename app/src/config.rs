@@ -1,0 +1,236 @@
+//! Harold's configuration: `~/.config/harold/config.toml` (or `--config FILE`).
+//!
+//! Every field is optional; a missing file means all defaults. Command-line flags override it.
+//! `harold config schema` prints the JSON Schema generated from these types (checked in as
+//! `app/config.schema.json`), so editors can validate and complete the file.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Harold's configuration.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    /// Start paused (mic closed, overlay hidden) until `harold toggle` or `harold resume`.
+    pub start_paused: bool,
+    /// Folder for the conversation log and llama-server's output. `~` is expanded.
+    pub log_dir: String,
+    pub server: ServerConfig,
+    pub audio: AudioConfig,
+    pub vad: VadConfig,
+    pub agent: AgentConfig,
+    pub overlay: OverlayConfig,
+    pub socket: SocketConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            start_paused: false,
+            log_dir: "~/.local/state/harold".into(),
+            server: Default::default(),
+            audio: Default::default(),
+            vad: Default::default(),
+            agent: Default::default(),
+            overlay: Default::default(),
+            socket: Default::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Device {
+    /// Fastest on the i5-1038NG7 (~0.9x real time vs 0.44x on the Iris iGPU).
+    Cpu,
+    /// Vulkan, all layers offloaded.
+    Gpu,
+}
+
+/// The model server: llama.cpp's `llama-server` with the realtime API.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerConfig {
+    /// Realtime endpoint. If nothing listens on its host and port, Harold starts llama-server there.
+    pub url: String,
+    /// Start llama-server when nothing is listening on `url`. If false, a running server is required.
+    pub spawn: bool,
+    /// The llama-server executable.
+    pub binary: String,
+    /// Model GGUF (required when Harold starts the server). `~` is expanded.
+    pub model: Option<String>,
+    /// Multimodal (audio) projector GGUF. `~` is expanded.
+    pub mmproj: Option<String>,
+    pub device: Device,
+    /// Context size in tokens, shared by all slots.
+    pub context: u32,
+    /// Parallel slots: one for the conversation, one for transcribing what you say.
+    pub slots: u32,
+    /// Extra llama-server arguments, appended last.
+    pub extra_args: Vec<String>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            url: "ws://127.0.0.1:8080/v1/realtime".into(),
+            spawn: true,
+            binary: "llama-server".into(),
+            model: None,
+            mmproj: None,
+            device: Device::Cpu,
+            context: 16384,
+            slots: 2,
+            extra_args: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct AudioConfig {
+    /// Input device: part of its name (see `harold --list-devices`). Default: the system default.
+    pub input_device: Option<String>,
+    /// Output device: part of its name. Default: the system default.
+    pub output_device: Option<String>,
+    /// Boost on the mic in dB. 24 suits the very quiet MacBook T2 internal mic; use ~0 for a headset.
+    pub mic_gain_db: f64,
+    /// Seconds of reply audio to queue before playing. Raise it if speech stutters.
+    pub prebuffer_s: f64,
+    /// Speak replies (false: text only).
+    pub speak: bool,
+    /// Transcribe what you say, for the conversation log and "never mind" detection (needs 2 slots).
+    pub transcribe: bool,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self { input_device: None, output_device: None, mic_gain_db: 24.0, prebuffer_s: 0.8, speak: true, transcribe: true }
+    }
+}
+
+/// When your turn starts and ends (energy-based voice detection with an adaptive noise floor).
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct VadConfig {
+    /// How far above the noise floor counts as speech, in dB. Raise it if room noise triggers Harold.
+    pub margin_db: f64,
+    /// Never trigger below this level (dBFS), even in a silent room.
+    pub min_db: f64,
+    /// Speech needed before a turn opens, in ms (filters clicks and coughs).
+    pub start_ms: u32,
+    /// Silence that ends your turn, in ms.
+    pub end_ms: u32,
+    /// Audio kept from before the trigger, in ms, so first syllables aren't cut.
+    pub preroll_ms: u32,
+}
+
+impl Default for VadConfig {
+    fn default() -> Self {
+        Self { margin_db: 8.0, min_db: -48.0, start_ms: 200, end_ms: 800, preroll_ms: 300 }
+    }
+}
+
+/// The agent that does the real work behind `look_into`.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct AgentConfig {
+    /// Command that gets the request on stdin and prints a short spoken answer on stdout.
+    /// Default: `claude -p --model haiku` with read-only tools (see app/src/agent.rs).
+    pub command: Option<Vec<String>>,
+    /// Give up on a request after this many seconds.
+    pub timeout_s: u64,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self { command: None, timeout_s: 600 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum OverlayStyle {
+    /// Glowing wavy lines, bottom centre.
+    Waves,
+    /// A glowing orb, bottom right.
+    Orb,
+    /// No overlay.
+    None,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct OverlayConfig {
+    pub style: OverlayStyle,
+}
+
+impl Default for OverlayConfig {
+    fn default() -> Self {
+        Self { style: OverlayStyle::Waves }
+    }
+}
+
+/// The control socket other programs use to toggle Harold or have him tell you something.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct SocketConfig {
+    /// Default: `$XDG_RUNTIME_DIR/harold.sock`.
+    pub path: Option<String>,
+}
+
+impl Config {
+    pub fn default_path() -> PathBuf {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join(".config"));
+        base.join("harold/config.toml")
+    }
+
+    /// Load `path`, or the default location (where a missing file means defaults).
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let (path, required) = match path {
+            Some(p) => (p.to_path_buf(), true),
+            None => (Self::default_path(), false),
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("reading {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub fn log_dir(&self) -> PathBuf {
+        expand(&self.log_dir)
+    }
+
+    pub fn socket_path(&self) -> PathBuf {
+        match &self.socket.path {
+            Some(p) => expand(p),
+            None => std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("harold.sock"),
+        }
+    }
+
+    pub fn schema() -> String {
+        serde_json::to_string_pretty(&schemars::schema_for!(Config)).unwrap()
+    }
+}
+
+pub fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// Expand a leading `~/`.
+pub fn expand(p: &str) -> PathBuf {
+    match p.strip_prefix("~/") {
+        Some(rest) => home().join(rest),
+        None if p == "~" => home(),
+        None => PathBuf::from(p),
+    }
+}
