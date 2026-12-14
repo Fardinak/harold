@@ -1,0 +1,13 @@
+{"audio_s":1.68,"avg_cores":1.457372045655108,"chunks":1,"cpu_s":0.6099999999999999,"eos_missed":0,"first_audio_ms":100.112266,"rep":0,"text":"short","wall_s":0.418561617,"x_realtime":4.013745961804233}
+{"audio_s":1.84,"avg_cores":1.4058145020309496,"chunks":1,"cpu_s":0.6600000000000001,"eos_missed":0,"first_audio_ms":100.039692,"rep":1,"text":"short","wall_s":0.469478725,"x_realtime":3.919240429904465}
+{"audio_s":1.76,"avg_cores":1.4202552069254368,"chunks":1,"cpu_s":0.6499999999999999,"eos_missed":0,"first_audio_ms":110.79549800000001,"rep":2,"text":"short","wall_s":0.457664226,"x_realtime":3.8456140987519527}
+{"audio_s":5.36,"avg_cores":1.4648108477696389,"chunks":1,"cpu_s":1.7800000000000002,"eos_missed":0,"first_audio_ms":111.063631,"rep":0,"text":"medium","wall_s":1.215173961,"x_realtime":4.41089109216026}
+{"audio_s":5.68,"avg_cores":1.4774061967046634,"chunks":1,"cpu_s":1.92,"eos_missed":0,"first_audio_ms":101.280018,"rep":1,"text":"medium","wall_s":1.299574893,"x_realtime":4.370659998584629}
+{"audio_s":5.6,"avg_cores":1.4825185711028543,"chunks":1,"cpu_s":1.8199999999999994,"eos_missed":0,"first_audio_ms":108.336558,"rep":2,"text":"medium","wall_s":1.227640608,"x_realtime":4.5615956033934}
+{"audio_s":13.2,"avg_cores":1.4313293014684305,"chunks":3,"cpu_s":4.32,"eos_missed":0,"first_audio_ms":112.97975100000001,"rep":0,"text":"long","wall_s":3.018173383,"x_realtime":4.373506198931315}
+{"audio_s":13.2,"avg_cores":1.4485381370349615,"chunks":3,"cpu_s":4.33,"eos_missed":0,"first_audio_ms":99.74199,"rep":1,"text":"long","wall_s":2.989220573,"x_realtime":4.415866838074248}
+{"audio_s":12.96,"avg_cores":1.408096167033035,"chunks":3,"cpu_s":4.390000000000001,"eos_missed":0,"first_audio_ms":95.70244799999999,"rep":2,"text":"long","wall_s":3.117684788,"x_realtime":4.156930825682946}
+{"audio_s":6.88,"avg_cores":1.4531551822700637,"chunks":2,"cpu_s":2.3000000000000007,"eos_missed":0,"first_audio_ms":95.710697,"rep":0,"text":"tagged","wall_s":1.582762824,"x_realtime":4.34682941479045}
+{"audio_s":6.32,"avg_cores":1.3292264139458483,"chunks":2,"cpu_s":2.1799999999999997,"eos_missed":0,"first_audio_ms":102.80957599999999,"rep":1,"text":"tagged","wall_s":1.64005167,"x_realtime":3.8535371266686984}
+{"audio_s":5.44,"avg_cores":1.3824247701995462,"chunks":2,"cpu_s":2.009999999999998,"eos_missed":0,"first_audio_ms":123.377145,"rep":2,"text":"tagged","wall_s":1.453967003,"x_realtime":3.7414879352664374}
+{"load_s":1.217216342,"peak_rss_mb":227.4453125,"rss_after_load_mb":192.92578125,"rss_end_mb":206.61328125,"rss_start_mb":6.1875,"summary":true,"total_cpu_s":28.56,"voice":"3575"}

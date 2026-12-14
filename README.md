@@ -116,6 +116,101 @@ The CLI wraps it: `harold toggle|pause|resume|status` and
 model as `[A message from CI: …] Tell the user about it briefly and naturally.`, so Harold says it
 in his own words. The socket also keeps a second Harold from starting.
 
+## The cascade pipeline: Parakeet → Claude → Silencio-2
+
+With `pipeline = "cascade"` (or `--pipeline cascade`), LFM3 and llama-server aren't used at all:
+
+```
+mic ─▶ Silero VAD ─▶ Parakeet (transcribe.cpp, in-process, streaming)
+                         ─▶ claude -p --model haiku (one long-running stream-json session, no tools)
+                         ─▶ Silencio-2 (in-process) ─▶ speaker
+              [[look_into: …]] in Claude's reply ─▶ background claude -p task ─▶ answer told later
+```
+
+- **Hearing:** Parakeet Unified EN 0.6B, the same GGUF T3 Code uses, run with
+  [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) (MIT, `transcribe-cpp` crate,
+  built from source: needs CMake). It decodes while you talk, so the transcript is ready about
+  0.3 s after your turn ends.
+- **Thinking:** one `claude` Haiku session stays running for the whole conversation (`app/src/brain.rs`).
+  - It has no tools, so it only talks, and its replies are worded for speech. Its prompt also
+    lets it use Silencio-2's emotion and sound tags.
+  - For real work it writes `[[look_into: request]]`, which Harold runs as a background task like
+    before. If it writes no words first, Harold says a stock acknowledgement.
+  - Each message is prefixed with `[Running: …]`, so it answers progress questions itself.
+    `[[never_mind: n]]` cancels a request.
+- **Speaking:** Silencio-2, as below. `tts.engine` is ignored: the cascade always uses Silencio-2.
+
+```toml
+pipeline = "cascade"
+
+[asr]
+model = "/home/fardin/.t3/userdata/speech/models/parakeet-unified-en-0.6b-Q8_0.gguf"
+threads = 4
+
+[tts]
+model_dir = "/home/fardin/Projects/harold/models/silencio2"
+voice = "male"
+```
+
+The pipelines compared, measured on the full bench (`eval/pipelines/README.md` has the details):
+
+| | LFM3 | Cascade |
+|---|---|---|
+| Peak RAM | 2.7 GB | 1.6 GB |
+| CPU, average over the run | 3.0 cores | 0.33 cores |
+| Turns as expected | 10/10 (5 via the safety net) | 10/10 |
+| End of speech → first audio, median | 1.2 s | ~3.7–4.2 s |
+
+The cascade's delay is almost all Claude's time to first token (1.1–4.8 s per turn from here).
+Parakeet and Silencio-2 add about 0.5 s together.
+
+## Harold's voice: LFM3 or Silencio-2
+
+By default LFM3-Audio speaks its replies itself, in its female voice; with tools offered it ignores
+the voice setting. With `tts.engine = "silencio"`, LFM3 only writes text, and
+[Silencio-2](https://huggingface.co/BlueRoseLabs/Silencio-2) speaks it in-process with tract
+(`app/src/tts.rs`). Silencio-2 offers a male or female voice and emotion and sound tags. It runs
+about 6× faster than real time and adds about 1.5 cores and 230 MB of RAM while Harold talks.
+
+```toml
+[tts]
+engine = "silencio"                                  # or "lfm3" (default)
+model_dir = "/home/fardin/Projects/harold/models/silencio2"
+voice = "male"                                       # "male" (7127), "female" (3575) or a voice id
+```
+
+`--tts silencio|lfm3` and `--tts-voice` override the config for one run, and also work with
+`harold bench`. The model is an ONNX export made by `eval/silencio2/scripts/export_onnx.py`;
+`eval/silencio2/README.md` has the steps, the measurements and the open speed work. Copy
+`flow_prefill.onnx`, `flow_step.onnx`, `mimi_decode.onnx`, `tokenizer.json`, `meta.json` and
+`voices/` into `model_dir`.
+
+Replies are spoken sentence by sentence as LFM3 writes them. In text-only mode LFM3 behaves
+differently from audio mode:
+- It calls `look_into` straight away, so the forced safety-net call wasn't needed in the bench
+  (0/10 against 5/10). But it no longer says anything first.
+- Its follow-up turn after a tool call writes the call out again as text instead of speaking.
+
+So with Silencio-2, Harold speaks for himself after tool calls: a stock acknowledgement ("Sure,
+one sec.", "On it.", …) for a new request, and short lines for progress and cancels ("Still on it,
+12 seconds so far.", "Okay, I've dropped it."). The tool result is then taken silently.
+
+**Bench (2026-12-14, CPU, load ~3–5 from other jobs):**
+
+| | LFM3 speaks | Silencio-2 (male) |
+|---|---|---|
+| Turns as expected | 10/10 (5 only via the safety net) | 9/10 (0 via the safety net) |
+| Response median (end of speech to first audio) | 1.22 s | 1.73 s |
+| First audio after the turn closed, median | 0.43 s | 1.00 s |
+| Small talk, first audio after the turn closed | ~0.4 s | ~0.45 s |
+| Speech speed | 1.25× real time | 6.05× real time |
+
+- **Requests are slower to acknowledge.** The server sends a tool call only once LFM3 has
+  generated all of it, so Harold's "Sure, one sec." can't start earlier. That is about 0.5 s later
+  than LFM3's own "I'll look that up".
+- **The miss:** "Hi Harold, tell me a little about yourself" became a `look_into` in text-only
+  mode, in both runs.
+
 ## Benchmark
 
 ```sh
@@ -247,7 +342,9 @@ also told the request came from speech and to say what it understood if it seems
 - Silero hears any voice as speech: a TV or someone else talking in the room opens a turn.
 - The delegated agent is read-only (see above): it can't write files or run commands yet.
 - English only for voice chat (model limit).
-- Harold's voice is the model's female voice: with tools offered, LFM3-Audio ignores the voice setting.
+- With `tts.engine = "lfm3"`, Harold's voice is the model's female voice: with tools offered, LFM3-Audio
+  ignores the voice setting. Silencio-2 (above) has male and female voices.
+- Silencio-2 isn't prompted to use its emotion and sound tags yet, so it speaks in a neutral tone.
 - **"Never mind" is unreliable.** The model rarely calls `never_mind`. If Harold *says* he stopped
   something ("I've stopped looking into the weather"), the client cancels the best-matching request
   itself; if he just says "OK, let's move on", the request keeps running and its answer still arrives.

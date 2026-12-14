@@ -15,6 +15,17 @@
         }
       ]
     },
+    "asr": {
+      "default": {
+        "model": null,
+        "threads": 4
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/AsrConfig"
+        }
+      ]
+    },
     "audio": {
       "default": {
         "input_device": null,
@@ -30,6 +41,16 @@
         }
       ]
     },
+    "brain": {
+      "default": {
+        "command": null
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/BrainConfig"
+        }
+      ]
+    },
     "log_dir": {
       "description": "Folder for the conversation log and llama-server's output. `~` is expanded.",
       "default": "~/.local/state/harold",
@@ -42,6 +63,15 @@
       "allOf": [
         {
           "$ref": "#/definitions/OverlayConfig"
+        }
+      ]
+    },
+    "pipeline": {
+      "description": "How Harold hears, thinks and speaks.",
+      "default": "lfm3",
+      "allOf": [
+        {
+          "$ref": "#/definitions/Pipeline"
         }
       ]
     },
@@ -77,6 +107,18 @@
       "description": "Start paused (mic closed, overlay hidden) until `harold toggle` or `harold resume`.",
       "default": false,
       "type": "boolean"
+    },
+    "tts": {
+      "default": {
+        "engine": "lfm3",
+        "model_dir": null,
+        "voice": "male"
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/TtsConfig"
+        }
+      ]
     },
     "vad": {
       "default": {
@@ -123,6 +165,27 @@
       },
       "additionalProperties": false
     },
+    "AsrConfig": {
+      "description": "Speech recognition for the cascade pipeline: a transcribe.cpp GGUF, run in-process.",
+      "type": "object",
+      "properties": {
+        "model": {
+          "description": "The model, e.g. parakeet-unified-en-0.6b-Q8_0.gguf from https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf. `~` is expanded.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threads": {
+          "description": "CPU threads (0: the library's default).",
+          "default": 4,
+          "type": "integer",
+          "format": "int32"
+        }
+      },
+      "additionalProperties": false
+    },
     "AudioConfig": {
       "type": "object",
       "properties": {
@@ -163,6 +226,24 @@
           "description": "Transcribe what you say, for the conversation log and \"never mind\" detection (needs 2 slots).",
           "default": true,
           "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrainConfig": {
+      "description": "The conversation model for the cascade pipeline: a long-running command speaking Claude Code's stream-json protocol.",
+      "type": "object",
+      "properties": {
+        "command": {
+          "description": "Default: `claude -p --model haiku` in stream-json mode, without tools (see app/src/brain.rs).",
+          "default": null,
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
@@ -220,6 +301,24 @@
           "type": "string",
           "enum": [
             "none"
+          ]
+        }
+      ]
+    },
+    "Pipeline": {
+      "oneOf": [
+        {
+          "description": "LFM3-Audio on llama-server hears, chats and calls tools (`[server]`); `[tts]` picks the voice.",
+          "type": "string",
+          "enum": [
+            "lfm3"
+          ]
+        },
+        {
+          "description": "Three steps: Parakeet hears (`[asr]`), Claude thinks (`[brain]`), Silencio-2 speaks (`[tts]`, whose engine is then always Silencio-2). No llama-server.",
+          "type": "string",
+          "enum": [
+            "cascade"
           ]
         }
       ]
@@ -306,6 +405,52 @@
         }
       },
       "additionalProperties": false
+    },
+    "TtsConfig": {
+      "description": "Who speaks Harold's replies.",
+      "type": "object",
+      "properties": {
+        "engine": {
+          "default": "lfm3",
+          "allOf": [
+            {
+              "$ref": "#/definitions/TtsEngine"
+            }
+          ]
+        },
+        "model_dir": {
+          "description": "Silencio-2 ONNX export (flow_prefill.onnx, flow_step.onnx, mimi_decode.onnx, tokenizer.json, meta.json, voices/), made by eval/silencio2/scripts/export_onnx.py. `~` is expanded.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "voice": {
+          "description": "Silencio-2 voice: \"male\" (7127), \"female\" (3575) or another exported voice id.",
+          "default": "male",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "TtsEngine": {
+      "oneOf": [
+        {
+          "description": "LFM3-Audio speaks its replies itself (its female voice: with tools offered it ignores the voice setting).",
+          "type": "string",
+          "enum": [
+            "lfm3"
+          ]
+        },
+        {
+          "description": "LFM3-Audio only writes text and Silencio-2 speaks it, in-process with tract: male or female voice, emotion and sound tags. Needs `model_dir`.",
+          "type": "string",
+          "enum": [
+            "silencio"
+          ]
+        }
+      ]
     },
     "VadConfig": {
       "description": "When your turn starts and ends.",

@@ -1,0 +1,17 @@
+[package]
+name = "silencio2-tract"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Silencio-2 TTS on tract (ONNX), to evaluate it for Harold: parity, speed, RAM"
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+tract-onnx = "0.23"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+
+[profile.release]
+debug = false
+lto = "thin"
+codegen-units = 1

@@ -20,7 +20,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::{Agent, TaskManager};
 use crate::audio::{Speaker, FRAME_SAMPLES, MIC_RATE};
-use crate::config::{expand, Config, Device, VadEngine};
+use crate::cascade::{self, Cascade};
+use crate::config::{expand, Config, Device, Pipeline, TtsEngine, VadEngine};
 use crate::silero::SileroModel;
 use crate::realtime::Realtime;
 use crate::session::{self, Control, Harold, Kind, Observed};
@@ -74,6 +75,15 @@ pub struct BenchArgs {
     /// Silence that ends a turn, in ms (default: the config's)
     #[arg(long)]
     vad_end_ms: Option<u32>,
+    /// Who speaks: lfm3 or silencio (default: the config's)
+    #[arg(long, value_parser = ["lfm3", "silencio"])]
+    tts: Option<String>,
+    /// Silencio-2 voice: male, female or a voice id (default: the config's)
+    #[arg(long)]
+    tts_voice: Option<String>,
+    /// lfm3 or cascade (Parakeet -> Claude -> Silencio-2) (default: the config's)
+    #[arg(long, value_parser = ["lfm3", "cascade"])]
+    pipeline: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -168,6 +178,8 @@ struct Results {
     voice: String,
     vad: String,
     vad_end_ms: u32,
+    /// "lfm3", or "silencio:<voice>"
+    tts: String,
     summary: Summary,
     turns: Vec<TurnResult>,
 }
@@ -274,7 +286,20 @@ pub async fn run(mut cfg: Config, a: BenchArgs) -> Result<()> {
     if let Some(ms) = a.vad_end_ms {
         cfg.vad.end_ms = ms;
     }
+    if let Some(v) = &a.tts {
+        cfg.tts.engine = if v == "silencio" { TtsEngine::Silencio } else { TtsEngine::Lfm3 };
+    }
+    if let Some(v) = &a.tts_voice {
+        cfg.tts.voice = v.clone();
+    }
+    if let Some(v) = &a.pipeline {
+        cfg.pipeline = if v == "cascade" { Pipeline::Cascade } else { Pipeline::Lfm3 };
+    }
+    if cfg.pipeline == Pipeline::Cascade {
+        cfg.tts.engine = TtsEngine::Silencio;
+    }
     let silero = crate::audio::load_vad_model(&cfg.vad)?;
+    let tts = crate::config::load_tts(&cfg.tts)?.map(Arc::new);
     let scenarios: Scenarios = match &a.scenarios {
         Some(p) => toml::from_str(&std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?)
             .with_context(|| format!("parsing {}", p.display()))?,
@@ -324,19 +349,25 @@ pub async fn run(mut cfg: Config, a: BenchArgs) -> Result<()> {
     server_cfg.extra_args.extend(a.server_args.iter().cloned());
     server_cfg.spawn = a.url.is_none();
     server_cfg.url = a.url.clone().unwrap_or_else(|| format!("ws://127.0.0.1:{}/v1/realtime", a.port));
-    let server = crate::server::ensure(&server_cfg, &out_dir.join("llama-server.log")).await?;
+    let server = if cfg.pipeline == Pipeline::Cascade {
+        None // nothing to serve: Parakeet and Silencio-2 run in-process, Claude is a child process
+    } else {
+        Some(crate::server::ensure(&server_cfg, &out_dir.join("llama-server.log")).await?)
+    };
 
     let mut results = Vec::new();
     let mut model_name = String::new();
     for (c, phrases) in conversations.iter().zip(audio) {
         println!("\n{}", c.name);
-        match conversation(&cfg, silero.clone(), &server_cfg.url, &scenarios.defaults, c, phrases, &a, &out_dir, &mut model_name).await {
+        match conversation(&cfg, silero.clone(), tts.clone(), &server_cfg.url, &scenarios.defaults, c, phrases, &a, &out_dir, &mut model_name).await {
             Ok(mut r) => results.append(&mut r),
             Err(e) => println!("  ✗ {e:#}"),
         }
         tokio::time::sleep(Duration::from_millis(500)).await; // let the server free the slots
     }
-    server.stop().await;
+    if let Some(s) = server {
+        s.stop().await;
+    }
 
     let mut fa: Vec<f32> = results.iter().filter_map(|r| r.first_audio_s).collect();
     let mut rs: Vec<f32> = results.iter().filter_map(|r| r.response_s).collect();
@@ -366,6 +397,10 @@ pub async fn run(mut cfg: Config, a: BenchArgs) -> Result<()> {
         voice: a.voice.clone(),
         vad: format!("{:?}", cfg.vad.engine).to_lowercase(),
         vad_end_ms: cfg.vad.end_ms,
+        tts: match cfg.tts.engine {
+            TtsEngine::Lfm3 => "lfm3".into(),
+            TtsEngine::Silencio => format!("silencio:{}", crate::tts::voice_id(&cfg.tts.voice)),
+        },
         summary,
         turns: results,
     };
@@ -376,15 +411,63 @@ pub async fn run(mut cfg: Config, a: BenchArgs) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn conversation(cfg: &Config, silero: Option<SileroModel>, url: &str, defaults: &Defaults, c: &Conversation, phrases: Vec<Vec<i16>>,
+async fn conversation(cfg: &Config, silero: Option<SileroModel>, tts: Option<Arc<crate::tts::Engine>>, url: &str, defaults: &Defaults, c: &Conversation, phrases: Vec<Vec<i16>>,
                       a: &BenchArgs, out_dir: &Path, model_name: &mut String) -> Result<Vec<TurnResult>> {
-    let (rt, events) = Realtime::connect(url).await?;
-    *model_name = rt.session["model"].as_str().unwrap_or("?").to_string();
     let ui = Arc::new(UiState::default());
-    let speaker = Speaker::virtual_(rt.output_rate(), cfg.audio.prebuffer_s as f32, ui.clone());
     let (mic_tx, mic_rx) = mpsc::channel(500);
     let (ctl_tx, ctl_rx) = mpsc::channel(16);
     let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+    let agent = Agent::Canned {
+        delay: Duration::from_secs_f32(c.agent_delay_s.unwrap_or(defaults.agent_delay_s)),
+        answer: c.agent_answer.clone().unwrap_or_else(|| defaults.agent_answer.clone()),
+    };
+    let wait_for_answers = c.wait_for_answers.unwrap_or(defaults.wait_for_answers);
+    let (tasks, finished) = TaskManager::new(agent, Duration::from_secs(600));
+    let (speaker, session, has_transcriber) = if cfg.pipeline == Pipeline::Cascade {
+        *model_name = format!("cascade: {} + {} + silencio-2:{}",
+            cfg.asr.model.as_deref().unwrap_or("?").rsplit('/').next().unwrap_or("?"),
+            cfg.brain.command.as_ref().map(|c| c.join(" ")).unwrap_or_else(|| "claude haiku".into()),
+            crate::tts::voice_id(&cfg.tts.voice));
+        let speaker = Speaker::virtual_(crate::tts::SAMPLE_RATE, 0.0, ui.clone());
+        let engine = tts.context("the cascade pipeline needs Silencio-2")?;
+        let parts = crate::cascade_parts(cfg, engine, &speaker)?;
+        let harold = Cascade::new(
+            cascade::Config { voice: true, vad: cfg.vad.clone(), silero, start_paused: false, echo: false, log_dir: None },
+            parts.asr, parts.brain, parts.speech, speaker.clone(), tasks, None, ui, Some(obs_tx),
+        );
+        let inputs = cascade::Inputs {
+            mic: Some(mic_rx), text: None, heard: parts.heard, brain: parts.brain_events, spoken: parts.spoken,
+            finished, control: ctl_rx,
+        };
+        (speaker, tokio::spawn(harold.run(inputs)), true)
+    } else {
+        let (speaker, session, has_transcriber) =
+            realtime_harold(cfg, silero, tts, url, a, model_name, ui, mic_rx, ctl_rx, obs_tx, tasks, finished).await?;
+        (speaker, session, has_transcriber)
+    };
+    let queue = Arc::new(Mutex::new(Feed::default()));
+    let feeder = spawn_feeder(queue.clone(), mic_tx);
+    conversation_turns(c, phrases, a, out_dir, wait_for_answers, has_transcriber, speaker, session, feeder, queue, ctl_tx, &mut obs_rx).await
+}
+
+/// Harold on the realtime pipeline (LFM3 on llama-server), for one bench conversation.
+#[allow(clippy::too_many_arguments)]
+async fn realtime_harold(cfg: &Config, silero: Option<SileroModel>, tts: Option<Arc<crate::tts::Engine>>, url: &str,
+                         a: &BenchArgs, model_name: &mut String, ui: Arc<UiState>, mic_rx: mpsc::Receiver<Vec<i16>>,
+                         ctl_rx: mpsc::Receiver<Control>, obs_tx: mpsc::UnboundedSender<Observed>, tasks: TaskManager,
+                         finished: mpsc::UnboundedReceiver<crate::agent::Finished>)
+                         -> Result<(Speaker, tokio::task::JoinHandle<Result<()>>, bool)> {
+    let (rt, events) = Realtime::connect(url).await?;
+    *model_name = rt.session["model"].as_str().unwrap_or("?").to_string();
+    let rate = if tts.is_some() { crate::tts::SAMPLE_RATE } else { rt.output_rate() };
+    let speaker = Speaker::virtual_(rate, cfg.audio.prebuffer_s as f32, ui.clone());
+    let (speech, spoken) = match tts {
+        Some(e) => {
+            let (s, rx) = crate::tts::Speech::start(e, speaker.clone());
+            (Some(s), Some(rx))
+        }
+        None => (None, None),
+    };
     let (transcriber, transcripts) = if a.no_transcript {
         (None, None)
     } else {
@@ -394,22 +477,21 @@ async fn conversation(cfg: &Config, silero: Option<SileroModel>, url: &str, defa
         }
     };
     let has_transcriber = transcriber.is_some();
-    let agent = Agent::Canned {
-        delay: Duration::from_secs_f32(c.agent_delay_s.unwrap_or(defaults.agent_delay_s)),
-        answer: c.agent_answer.clone().unwrap_or_else(|| defaults.agent_answer.clone()),
-    };
-    let wait_for_answers = c.wait_for_answers.unwrap_or(defaults.wait_for_answers);
-    let (tasks, finished) = TaskManager::new(agent, Duration::from_secs(600));
     let harold = Harold::new(
         rt,
-        session::Config { voice: true, speak: true, vad: cfg.vad.clone(), silero, start_paused: false, echo: false, log_dir: None },
+        session::Config { voice: true, speak: true, vad: cfg.vad.clone(), silero, start_paused: false, echo: false, log_dir: None, speech },
         tasks, Some(speaker.clone()), None, transcriber, ui, Some(obs_tx),
     );
-    let inputs = session::Inputs { events, mic: Some(mic_rx), text: None, transcripts, finished, control: ctl_rx };
-    let session = tokio::spawn(harold.run(inputs));
-    let queue = Arc::new(Mutex::new(Feed::default()));
-    let feeder = spawn_feeder(queue.clone(), mic_tx);
+    let inputs = session::Inputs { events, mic: Some(mic_rx), text: None, transcripts, finished, control: ctl_rx, spoken };
+    Ok((speaker, tokio::spawn(harold.run(inputs)), has_transcriber))
+}
 
+/// Play the conversation's turns into a running Harold and score them.
+#[allow(clippy::too_many_arguments)]
+async fn conversation_turns(c: &Conversation, phrases: Vec<Vec<i16>>, a: &BenchArgs, out_dir: &Path, wait_for_answers: bool,
+                            has_transcriber: bool, speaker: Speaker, session: tokio::task::JoinHandle<Result<()>>,
+                            feeder: tokio::task::JoinHandle<()>, queue: Arc<Mutex<Feed>>, ctl_tx: mpsc::Sender<Control>,
+                            obs_rx: &mut mpsc::UnboundedReceiver<Observed>) -> Result<Vec<TurnResult>> {
     let status = || async {
         let (tx, rx) = oneshot::channel();
         ctl_tx.send(Control::Status(tx)).await.ok()?;
@@ -551,6 +633,21 @@ fn score(c: &Conversation, turn: &Turn, speech_end: Option<Instant>, turn_end: O
                 let s = strip_tool_calls(&r.said);
                 if !s.is_empty() {
                     reply.push(s);
+                }
+            }
+            // Silencio-2: the audio of a Reply or AfterTool response, reported once it's all generated
+            Observed::Spoken(s) if matches!(s.kind, "reply" | "after_tool") => {
+                if let (Some(t), Some(end)) = (s.first_audio, turn_end) {
+                    if t > end && first_audio.is_none_or(|f| t < f) {
+                        first_audio = Some(t);
+                    }
+                }
+                if let Some(t) = s.first_audio {
+                    let gen = (s.done - t).as_secs_f32();
+                    if s.audio_s > best_audio && gen > 0.0 {
+                        best_audio = s.audio_s;
+                        speed = Some(s.audio_s / gen);
+                    }
                 }
             }
             _ => {}

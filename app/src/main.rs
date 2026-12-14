@@ -3,6 +3,9 @@
 //! subcommands talk to a running Harold through that socket, benchmark him, or show the config.
 
 mod agent;
+mod asr;
+mod brain;
+mod cascade;
 mod audio;
 mod bench;
 mod config;
@@ -13,6 +16,7 @@ mod server;
 mod session;
 mod silero;
 mod transcriber;
+mod tts;
 mod ui;
 mod wav;
 
@@ -27,7 +31,7 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
 
 use crate::audio::{Mic, Speaker, Vad, VadEvent};
-use crate::config::{Config, Device, OverlayStyle};
+use crate::config::{Config, Device, OverlayStyle, Pipeline, TtsEngine};
 use crate::ui::UiState;
 
 #[derive(Parser, Debug)]
@@ -138,6 +142,15 @@ struct RunArgs {
     /// Input device (part of its name)
     #[arg(long)]
     input_device: Option<String>,
+    /// Who speaks: lfm3 (the model's own audio) or silencio (Silencio-2 reads the model's text)
+    #[arg(long, value_parser = ["lfm3", "silencio"])]
+    tts: Option<String>,
+    /// Silencio-2 voice: male, female or a voice id
+    #[arg(long)]
+    tts_voice: Option<String>,
+    /// lfm3 (LFM3-Audio on llama-server) or cascade (Parakeet -> Claude -> Silencio-2)
+    #[arg(long, value_parser = ["lfm3", "cascade"])]
+    pipeline: Option<String>,
     /// Output device (part of its name)
     #[arg(long)]
     output_device: Option<String>,
@@ -199,6 +212,15 @@ impl RunArgs {
         }
         if let Some(v) = &self.input_device {
             c.audio.input_device = Some(v.clone());
+        }
+        if let Some(v) = &self.tts {
+            c.tts.engine = if v == "silencio" { TtsEngine::Silencio } else { TtsEngine::Lfm3 };
+        }
+        if let Some(v) = &self.tts_voice {
+            c.tts.voice = v.clone();
+        }
+        if let Some(v) = &self.pipeline {
+            c.pipeline = if v == "cascade" { Pipeline::Cascade } else { Pipeline::Lfm3 };
         }
         if let Some(v) = &self.output_device {
             c.audio.output_device = Some(v.clone());
@@ -279,11 +301,97 @@ async fn run(mut cfg: Config, a: RunArgs) -> Result<()> {
         OverlayStyle::None => {}
     }
 
+    if cfg.pipeline == Pipeline::Cascade {
+        return converse_cascade(&cfg, a.text, ui, ctl_rx).await;
+    }
     let log_dir = cfg.log_dir();
     let server = server::ensure(&cfg.server, &log_dir.join("llama-server.log")).await?;
     let result = converse(&cfg, a.text, ui, ctl_rx).await;
     server.stop().await;
     result
+}
+
+/// The parts of the cascade pipeline, loaded and started: Parakeet, Claude, Silencio-2.
+pub struct CascadeParts {
+    pub asr: asr::Asr,
+    pub heard: mpsc::UnboundedReceiver<asr::Heard>,
+    pub brain: brain::Brain,
+    pub brain_events: mpsc::UnboundedReceiver<brain::BrainEvent>,
+    pub speech: tts::Speech,
+    pub spoken: mpsc::UnboundedReceiver<tts::Spoken>,
+}
+
+pub fn cascade_parts(cfg: &Config, engine: Arc<tts::Engine>, speaker: &Speaker) -> Result<CascadeParts> {
+    let model = cfg.asr.model.as_deref().ok_or_else(|| anyhow::anyhow!("set asr.model in the config; see README.md"))?;
+    let (asr, heard) = asr::Asr::start(&config::expand(model), cfg.asr.threads)?;
+    let (brain, brain_events) = brain::Brain::new(cfg.brain.command.clone().unwrap_or_else(brain::default_brain_cmd));
+    let (speech, spoken) = tts::Speech::start(engine, speaker.clone());
+    Ok(CascadeParts { asr, heard, brain, brain_events, speech, spoken })
+}
+
+/// Silencio-2 for the cascade pipeline, whatever `tts.engine` says.
+pub fn cascade_tts(cfg: &Config) -> Result<Arc<tts::Engine>> {
+    let mut t = cfg.tts.clone();
+    t.engine = TtsEngine::Silencio;
+    Ok(Arc::new(config::load_tts(&t)?.expect("silencio")))
+}
+
+async fn converse_cascade(cfg: &Config, text: bool, ui: Arc<UiState>, ctl_rx: mpsc::Receiver<session::Control>) -> Result<()> {
+    let voice = !text;
+    let engine = cascade_tts(cfg)?;
+    // the cpal output stream stays here, in this future: it isn't Send
+    let (_out_stream, speaker) =
+        Speaker::open(cfg.audio.output_device.as_deref(), tts::SAMPLE_RATE, 0.0, ui.clone())?;
+    let parts = cascade_parts(cfg, engine, &speaker)?;
+    let (mic, mic_rx) = if voice {
+        let (tx, rx) = mpsc::channel(500);
+        let mic = Mic::new(cfg.audio.input_device.clone(), cfg.audio.mic_gain_db as f32, tx, ui.clone());
+        mic.set_open(true)?;
+        mic.set_open(false)?;
+        (Some(mic), Some(rx))
+    } else {
+        (None, None)
+    };
+    let text_rx = if voice {
+        None
+    } else {
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                if tx.send(l).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Some(rx)
+    };
+    let agent = agent::Agent::Command(cfg.agent.command.clone().unwrap_or_else(agent::default_agent_cmd));
+    let (tasks, finished) = agent::TaskManager::new(agent, Duration::from_secs(cfg.agent.timeout_s));
+    let harold = cascade::Cascade::new(
+        cascade::Config {
+            voice,
+            vad: cfg.vad.clone(),
+            silero: audio::load_vad_model(&cfg.vad)?,
+            start_paused: cfg.start_paused,
+            echo: true,
+            log_dir: Some(cfg.log_dir()),
+        },
+        parts.asr, parts.brain, parts.speech, speaker, tasks, mic, ui, None,
+    );
+    let inputs = cascade::Inputs {
+        mic: mic_rx, text: text_rx, heard: parts.heard, brain: parts.brain_events, spoken: parts.spoken,
+        finished, control: ctl_rx,
+    };
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        r = harold.run(inputs) => r,
+        _ = tokio::signal::ctrl_c() => {
+            println!();
+            Ok(())
+        }
+        _ = sigterm.recv() => Ok(()),
+    }
 }
 
 async fn converse(cfg: &Config, text: bool, ui: Arc<UiState>, ctl_rx: mpsc::Receiver<session::Control>) -> Result<()> {
@@ -293,12 +401,21 @@ async fn converse(cfg: &Config, text: bool, ui: Arc<UiState>, ctl_rx: mpsc::Rece
     let voice = !text;
     // the cpal output stream stays here, in this future: it isn't Send
     let mut _out_stream = None;
+    let engine = if cfg.audio.speak { config::load_tts(&cfg.tts)? } else { None };
+    let rate = if engine.is_some() { tts::SAMPLE_RATE } else { rt.output_rate() };
     let speaker = if cfg.audio.speak {
-        let (stream, spk) = Speaker::open(cfg.audio.output_device.as_deref(), rt.output_rate(), cfg.audio.prebuffer_s as f32, ui.clone())?;
+        let (stream, spk) = Speaker::open(cfg.audio.output_device.as_deref(), rate, cfg.audio.prebuffer_s as f32, ui.clone())?;
         _out_stream = Some(stream);
         Some(spk)
     } else {
         None
+    };
+    let (speech, spoken) = match (engine, &speaker) {
+        (Some(e), Some(spk)) => {
+            let (s, rx) = tts::Speech::start(Arc::new(e), spk.clone());
+            (Some(s), Some(rx))
+        }
+        _ => (None, None),
     };
     let (mic, mic_rx) = if voice {
         let (tx, rx) = mpsc::channel(500);
@@ -345,10 +462,11 @@ async fn converse(cfg: &Config, text: bool, ui: Arc<UiState>, ctl_rx: mpsc::Rece
             start_paused: cfg.start_paused,
             echo: true,
             log_dir: Some(cfg.log_dir()),
+            speech,
         },
         tasks, speaker, mic, transcriber, ui, None,
     );
-    let inputs = session::Inputs { events, mic: mic_rx, text: text_rx, transcripts, finished, control: ctl_rx };
+    let inputs = session::Inputs { events, mic: mic_rx, text: text_rx, transcripts, finished, control: ctl_rx, spoken };
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         r = harold.run(inputs) => r,

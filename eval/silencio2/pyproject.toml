@@ -1,0 +1,35 @@
+[project]
+name = "silencio2-eval"
+version = "0"
+description = "Benchmark Silencio-2 TTS on Harold's CPU (not part of the app)"
+requires-python = ">=3.12"
+dependencies = [
+  "torch>=2.5",
+  "numpy>=2",
+  "pydantic>=2",
+  "pyyaml",
+  "sentencepiece>=0.2.1",
+  "tokenizers>=0.21",
+  "safetensors>=0.4",
+  "scipy>=1.5",
+  "einops>=0.4",
+  "huggingface_hub>=0.13",
+  "requests>=2.20",
+  "typing_extensions>=4.10",
+  "soundfile>=0.12",
+  "psutil",
+  "onnx>=1.23.2",
+  "onnxruntime>=1.32.0",
+  "onnxscript>=0.7.2",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

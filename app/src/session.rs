@@ -20,6 +20,7 @@ use crate::audio::{Frame, Mic, Speaker, Vad, VadConfig, VadEvent, MIC_RATE};
 use crate::silero::SileroModel;
 use crate::realtime::{decode_audio, Events, Realtime};
 use crate::transcriber::{asks_to_cancel, Transcriber};
+use crate::tts::{Sentences, Speech, Spoken};
 use crate::ui::{Mode, UiState};
 
 /// LFM3-Audio is trained on the exact phrase "Respond with function calls, and interleaved text and
@@ -120,7 +121,7 @@ pub fn claims_stop(said: &str) -> bool {
 }
 
 /// Append to `<log_dir>/conversation-YYYY-MM-DD.log`, so you can check later what Harold heard.
-fn conversation_log(dir: &Option<PathBuf>, who: &str, text: &str) {
+pub fn conversation_log(dir: &Option<PathBuf>, who: &str, text: &str) {
     let Some(dir) = dir else { return };
     let now = chrono::Local::now();
     let res = std::fs::create_dir_all(dir).and_then(|_| {
@@ -165,6 +166,7 @@ pub struct Config {
     pub start_paused: bool,
     pub echo: bool,                  // print the conversation to stdout
     pub log_dir: Option<PathBuf>,    // conversation log; None: don't log
+    pub speech: Option<Speech>,      // Silencio-2 speaks the text replies; None: LFM3's own audio
 }
 
 /// Requests from outside the conversation: the control socket, or the benchmark.
@@ -196,6 +198,8 @@ pub enum Observed {
     TaskStarted,
     Cancelled { request: String },
     Response(ResponseReport),
+    /// Silencio-2 finished speaking a response (comes after its `Response`).
+    Spoken(Spoken),
 }
 
 #[derive(Clone, Debug)]
@@ -220,6 +224,7 @@ pub struct Inputs {
     pub transcripts: Option<Events>,
     pub finished: mpsc::UnboundedReceiver<Finished>,
     pub control: mpsc::Receiver<Control>,
+    pub spoken: Option<mpsc::UnboundedReceiver<Spoken>>,
 }
 
 pub struct Harold {
@@ -248,6 +253,8 @@ pub struct Harold {
     t_request: Instant,
     t_first_audio: Option<Instant>,
     audio_samples: usize,
+    sentences: Sentences, // the reply's text, cut into sentences for Silencio-2
+    acks: usize,          // which stock acknowledgement Harold said last
 }
 
 async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
@@ -284,6 +291,8 @@ impl Harold {
             t_request: Instant::now(),
             t_first_audio: None,
             audio_samples: 0,
+            sentences: Sentences::default(),
+            acks: 0,
         }
     }
 
@@ -304,7 +313,9 @@ impl Harold {
     /// Configure the session. Call before the first audio or message.
     fn configure(&self) {
         // With tools offered, LFM3-Audio ignores any voice setting and uses its female voice.
-        let modalities = if self.cfg.speak { json!(["text", "audio"]) } else { json!(["text"]) };
+        // With Silencio-2 it only writes: the text is spoken here.
+        let own_audio = self.cfg.speak && self.cfg.speech.is_none();
+        let modalities = if own_audio { json!(["text", "audio"]) } else { json!(["text"]) };
         self.rt.update_session(json!({
             "instructions": INSTRUCTIONS,
             "tools": tools(),
@@ -322,6 +333,7 @@ impl Harold {
             self.resume();
         }
         let mut transcripts = inp.transcripts.take();
+        let mut spoken = inp.spoken.take();
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let mut stdin_closed = false;
         loop {
@@ -343,6 +355,13 @@ impl Harold {
                     Some(l) => if !l.trim().is_empty() { self.pending_text.push_back(l.trim().to_string()) },
                     None => stdin_closed = true,
                 },
+                ev = recv_opt_unbounded(&mut spoken) => match ev {
+                    Some(s) => self.on_spoken(s),
+                    None => {
+                        log::error!("the speech thread stopped");
+                        spoken = None;
+                    }
+                },
                 Some(f) = inp.finished.recv() => self.on_task_finished(f),
                 Some(c) = inp.control.recv() => self.on_control(c),
                 _ = tick.tick() => {
@@ -362,8 +381,10 @@ impl Harold {
     }
 
     fn talking(&self) -> bool {
-        // audio still queued or just played (the speaker drains after response.done)
+        // audio still queued or just played (the speaker drains after response.done), or sentences
+        // still being spoken by Silencio-2
         self.speaker.as_ref().is_some_and(|s| s.busy(Duration::from_millis(400)))
+            || self.cfg.speech.as_ref().is_some_and(Speech::busy)
     }
 
     fn update_ui(&self) {
@@ -459,6 +480,10 @@ impl Harold {
         if self.responding && !matches!(self.kind, Kind::Close | Kind::Forced) {
             self.rt.send("response.cancel", Value::Null);
         }
+        self.sentences.reset();
+        if let Some(sp) = &self.cfg.speech {
+            sp.cancel();
+        }
         if let Some(s) = &self.speaker {
             s.flush();
         }
@@ -550,6 +575,7 @@ impl Harold {
         self.t_first_audio = None;
         self.audio_samples = 0;
         self.said.clear();
+        self.sentences.reset();
         self.rt.create_response(overrides);
     }
 
@@ -558,8 +584,10 @@ impl Harold {
     fn on_event(&mut self, ev: &Value) {
         match ev["type"].as_str().unwrap_or("") {
             "response.created" => {
-                // Forced and Close turns are text-only: no audio of their own to prebuffer
-                if let (Some(s), false) = (&self.speaker, matches!(self.kind, Kind::Forced | Kind::Close)) {
+                // Forced and Close turns are text-only: no audio of their own to prebuffer. Silencio-2
+                // runs ~5x faster than real time, so its audio plays as it comes.
+                let prebuffer = !matches!(self.kind, Kind::Forced | Kind::Close) && self.cfg.speech.is_none();
+                if let (Some(s), true) = (&self.speaker, prebuffer) {
                     s.begin();
                 }
             }
@@ -583,6 +611,11 @@ impl Harold {
                     self.text_open = true;
                 }
                 self.say(delta);
+                if let (Some(sp), true) = (&self.cfg.speech, self.audible()) {
+                    for sentence in self.sentences.push(delta) {
+                        sp.say(sentence);
+                    }
+                }
             }
             "response.output_text.done" => self.close_text(),
             "response.done" => self.response_done(&ev["response"]),
@@ -611,6 +644,14 @@ impl Harold {
         if let Some(s) = &self.speaker {
             s.end();
         }
+        if let (Some(sp), false) = (&self.cfg.speech, matches!(self.kind, Kind::Forced | Kind::Close)) {
+            if self.audible() {
+                if let Some(rest) = self.sentences.finish() {
+                    sp.say(rest);
+                }
+                sp.end(self.t_request, self.kind.as_str());
+            }
+        }
         self.report(response);
 
         let calls: Vec<&Value> = response["output"]
@@ -622,16 +663,33 @@ impl Harold {
         if !calls.is_empty() && completed && self.kind != Kind::Close {
             // did Harold already say something ("Sure, one sec.") before calling?
             let acknowledged = self.kind == Kind::Forced
-                || !self.said.replace("<tool_call>", "").trim().is_empty()
+                || !self.said.split("<tool_call>").next().unwrap_or("").trim().is_empty()
                 || self.audio_samples > 0;
             // tool outputs must come right after the response that asked for them
+            let mut lines = Vec::new();
             for call in &calls {
                 let name = call["name"].as_str().unwrap_or("");
                 let args = call["arguments"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("{}");
                 self.observe(Observed::ToolCall { name: name.into(), args: args.into(), forced: self.kind == Kind::Forced });
-                let output = self.run_tool(name, args, acknowledged);
+                // with Silencio-2, Harold says the acknowledgement himself (see spoken_line)
+                let output = self.run_tool(name, args, acknowledged || self.cfg.speech.is_some());
                 self.say(&format!("🔧 {name}({args}) → {output}\n"));
                 self.rt.tool_output(call["call_id"].as_str().unwrap_or(""), &output);
+                lines.extend(self.spoken_line(name, &output, acknowledged));
+            }
+            if self.cfg.speech.is_some() {
+                // Text-only LFM3 calls tools without a word first, and its follow-up turns write the
+                // call out again instead of speaking, so Harold speaks for himself here and takes the
+                // tool result silently.
+                if let (Some(sp), true, false) = (&self.cfg.speech, self.audible(), lines.is_empty()) {
+                    let line = lines.join(" ");
+                    self.say(&format!("🤖 {line}\n"));
+                    conversation_log(&self.cfg.log_dir, "harold", &line);
+                    sp.say(line);
+                    sp.end(self.t_request, Kind::AfterTool.as_str());
+                }
+                self.request_response(Kind::Close, Some(silent_close()));
+                return;
             }
             let only_started = calls.iter().all(|c| c["name"] == "look_into");
             if only_started && acknowledged {
@@ -671,6 +729,24 @@ impl Harold {
         self.try_announce();
     }
 
+    /// Whether the current response may be heard: not while paused, unless it's urgent.
+    fn audible(&self) -> bool {
+        self.active || self.urgent_while_paused
+    }
+
+    fn on_spoken(&mut self, s: Spoken) {
+        let mut parts = vec![format!("audio={:.1}s", s.audio_s)];
+        if let Some(t) = s.first_audio {
+            parts.push(format!("first_audio={:.2}s", (t - s.since).as_secs_f32()));
+            let gen = (s.done - t).as_secs_f32();
+            if gen > 0.0 && s.audio_s > 0.0 {
+                parts.push(format!("speed={:.2}x realtime", s.audio_s / gen));
+            }
+        }
+        log::info!("speech: {}", parts.join(" "));
+        self.observe(Observed::Spoken(s));
+    }
+
     fn report(&self, response: &Value) {
         let now = Instant::now();
         let rate = self.speaker.as_ref().map(|s| s.rate).unwrap_or(24000) as f32;
@@ -696,6 +772,7 @@ impl Harold {
             parts.push(format!("tokens={n}"));
         }
         log::info!("response: {}", parts.join(" "));
+        log::debug!("said: {:?}", self.said);
         self.observe(Observed::Response(ResponseReport {
             kind: self.kind,
             t_first_audio: self.t_first_audio,
@@ -756,6 +833,31 @@ impl Harold {
                 },
             },
             _ => format!("Error: unknown tool {name}."),
+        }
+    }
+
+    /// What Harold says himself after a tool call when Silencio-2 speaks (None: nothing). The tool
+    /// outputs are worded for the model, so these are short spoken versions.
+    fn spoken_line(&mut self, name: &str, output: &str, acknowledged: bool) -> Option<String> {
+        const ACKS: [&str; 5] = ["Sure, one sec.", "On it.", "Let me find out.", "Give me a moment.", "Sure, let me check."];
+        if output.starts_with("Error") {
+            return None;
+        }
+        match name {
+            "look_into" if output == STARTED => (!acknowledged).then(|| {
+                self.acks += 1;
+                ACKS[self.acks % ACKS.len()].to_string()
+            }),
+            "look_into" => Some("I'm still on it.".into()), // a repeat of a running request
+            "check_progress" => Some(match self.tasks.running().as_slice() {
+                [] => "Nothing's running right now.".into(),
+                [t] => format!("Still on it, {} seconds so far.", t.elapsed()),
+                ts => format!("I'm still working on {} things.", ts.len()),
+            }),
+            "never_mind" if output.starts_with("Stopped") => Some("Okay, I've dropped it.".into()),
+            "never_mind" if output.contains("already finished") => Some("That one's already done.".into()),
+            "never_mind" => Some("I'm not working on that.".into()),
+            _ => None,
         }
     }
 

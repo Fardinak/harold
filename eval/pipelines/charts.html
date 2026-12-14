@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  .viz { --lfm3: var(--chart-1); --cascade: var(--chart-2);
+         --asr: var(--chart-3); --claude: var(--chart-4); --tts: var(--chart-5);
+         font-family: var(--font-sans); color: var(--foreground); display: grid; gap: 28px; }
+  h2 { font-size: 15px; font-weight: 600; margin: 0 0 2px; }
+  .sub { font-size: 12px; color: var(--muted-foreground); margin: 0 0 10px; }
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--muted-foreground); margin-bottom: 6px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .sw { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+  .tile { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; }
+  .tile .k { font-size: 12px; color: var(--muted-foreground); }
+  .tile .row { display: grid; grid-template-columns: 64px 1fr auto; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; }
+  .tile .bar { height: 8px; border-radius: 0 4px 4px 0; }
+  .tile .val { font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; min-width: 72px; text-align: right; }
+  .tile .note { font-size: 11px; color: var(--muted-foreground); margin-top: 8px; }
+  svg { display: block; width: 100%; height: auto; overflow: visible; }
+  svg text { font-family: var(--font-sans); font-size: 11px; fill: var(--muted-foreground); }
+  svg .lbl { fill: var(--foreground); }
+  svg .grid { stroke: var(--border); stroke-width: 1; }
+  .tip { position: fixed; pointer-events: none; background: var(--popover); color: var(--popover-foreground);
+         border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-size: 12px; line-height: 1.4;
+         box-shadow: 0 4px 12px rgb(0 0 0 / .15); opacity: 0; transition: opacity .08s; z-index: 10; white-space: nowrap; }
+  .hit { fill: transparent; cursor: default; }
+  details { font-size: 12px; color: var(--muted-foreground); }
+  table { border-collapse: collapse; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  td, th { padding: 2px 10px 2px 0; text-align: left; }
+</style>
+</head>
+<body>
+<div class="viz">
+
+  <section>
+    <h2>LFM3 vs cascade (Parakeet → Claude Haiku → Silencio-2), full harold bench</h2>
+    <p class="sub">10 turns in 3 conversations, run back to back on an i5-1038NG7 (4 cores) with load 2–4 from other jobs. Canned agent in both.</p>
+    <div class="legend"><span><i class="sw" style="background:var(--lfm3)"></i>LFM3 (today)</span><span><i class="sw" style="background:var(--cascade)"></i>Cascade</span></div>
+    <div class="tiles" id="tiles"></div>
+  </section>
+
+  <section>
+    <h2>Peak RAM by process</h2>
+    <p class="sub">MB, from 0.5 s samples of the bench's process tree</p>
+    <svg id="ram" viewBox="0 0 700 120"></svg>
+  </section>
+
+  <section>
+    <h2>CPU in use over the bench run</h2>
+    <p class="sub">Cores, averaged over 5 s windows; whole process tree. Both runs play the same scenario in real time.</p>
+    <div class="legend"><span><i class="sw" style="background:var(--lfm3)"></i>LFM3</span><span><i class="sw" style="background:var(--cascade)"></i>Cascade</span></div>
+    <svg id="cpu" viewBox="0 0 700 220"></svg>
+  </section>
+
+  <section>
+    <h2>First audio after the turn closed, per turn</h2>
+    <p class="sub">Seconds from the VAD ending your turn to Harold's first sound. Cascade bars are split by step. Turns marked ⏳ waited behind Claude's warm-up (the bench starts a fresh Harold per conversation).</p>
+    <div class="legend">
+      <span><i class="sw" style="background:var(--lfm3)"></i>LFM3 total</span>
+      <span><i class="sw" style="background:var(--asr)"></i>Parakeet</span>
+      <span><i class="sw" style="background:var(--muted-foreground);opacity:.45"></i>Waiting for warm-up</span>
+      <span><i class="sw" style="background:var(--claude)"></i>Claude (to first token)</span>
+      <span><i class="sw" style="background:var(--tts)"></i>Silencio-2</span>
+    </div>
+    <svg id="turns" viewBox="0 0 700 470"></svg>
+    <details><summary>Table view</summary><table id="tbl"></table></details>
+  </section>
+</div>
+<div class="tip" id="tip"></div>
+
+<script>
+const NS = "http://www.w3.org/2000/svg";
+const el = (tag, attrs, parent, text) => { const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); if (text != null) e.textContent = text;
+  if (parent) parent.appendChild(e); return e; };
+const tip = document.getElementById("tip");
+function hover(node, html) {
+  node.addEventListener("mousemove", ev => { tip.innerHTML = html; tip.style.opacity = 1;
+    const x = Math.min(ev.clientX + 12, innerWidth - tip.offsetWidth - 8); tip.style.left = x + "px"; tip.style.top = (ev.clientY + 12) + "px"; });
+  node.addEventListener("mouseleave", () => tip.style.opacity = 0);
+}
+// a bar with only its data end rounded (4px)
+function bar(svg, x, y, w, h, fill, roundEnd, opacity) {
+  const r = roundEnd ? Math.min(4, w, h / 2) : 0;
+  const d = `M${x},${y} H${x + w - r} Q${x + w},${y} ${x + w},${y + r} V${y + h - r} Q${x + w},${y + h} ${x + w - r},${y + h} H${x} Z`;
+  return el("path", { d, fill, opacity: opacity ?? 1 }, svg);
+}
+
+// ---------------------------------------------------------------- tiles
+const tiles = [
+  { k: "Peak RAM", unit: " GB", lfm3: 2.71, cas: 1.59, note: "Lower is better", f: v => v.toFixed(1) },
+  { k: "CPU, average over the run", unit: " cores", lfm3: 3.01, cas: 0.33, note: "462 vs 64 CPU-seconds", f: v => v.toFixed(2) },
+  { k: "First audio after turn closed, median", unit: " s", lfm3: 0.44, cas: 3.4, note: "Cascade: almost all Claude API time", f: v => v.toFixed(2) },
+  { k: "Turns right without the safety net", unit: "/10", lfm3: 5, cas: 10, note: "Both 10/10 counting forced calls", f: v => v.toFixed(0) },
+];
+const tl = document.getElementById("tiles");
+for (const t of tiles) {
+  const max = Math.max(t.lfm3, t.cas);
+  const row = (name, v, color) => `<div class="row"><span>${name}</span><span><i class="bar" style="display:block;width:${(v / max * 100).toFixed(1)}%;background:${color}"></i></span><span class="val">${t.f(v)}${t.unit}</span></div>`;
+  tl.insertAdjacentHTML("beforeend", `<div class="tile"><div class="k">${t.k}</div>${row("LFM3", t.lfm3, "var(--lfm3)")}${row("Cascade", t.cas, "var(--cascade)")}<div class="note">${t.note}</div></div>`);
+}
+
+// ---------------------------------------------------------------- RAM stacked
+{
+  const svg = document.getElementById("ram");
+  const rows = [
+    { name: "LFM3", parts: [["harold", 39, "var(--lfm3)", 0.55], ["llama-server (LFM3-Audio 2B)", 2667, "var(--lfm3)", 1]] },
+    { name: "Cascade", parts: [["harold (Parakeet + Silencio-2 + VAD)", 1426, "var(--cascade)", 1], ["claude (Haiku session)", 176, "var(--cascade)", 0.55]] },
+  ];
+  const x0 = 70, W = 560, max = 2800, sx = v => v / max * W;
+  for (const g of [0, 1000, 2000]) { el("line", { x1: x0 + sx(g), x2: x0 + sx(g), y1: 4, y2: 96, class: "grid" }, svg); el("text", { x: x0 + sx(g), y: 112, "text-anchor": "middle" }, svg, g ? (g / 1000) + " GB" : "0"); }
+  rows.forEach((r, i) => {
+    const y = 14 + i * 44, h = 26;
+    el("text", { x: x0 - 8, y: y + 17, "text-anchor": "end", class: "lbl" }, svg, r.name);
+    let x = x0; const total = r.parts.reduce((s, p) => s + p[1], 0);
+    r.parts.forEach(([n, v, c, o], j) => {
+      const w = sx(v) - (j < r.parts.length - 1 ? 2 : 0);
+      const b = bar(svg, x, y, Math.max(w, 1), h, c, j === r.parts.length - 1, o);
+      hover(b, `<b>${r.name}</b> · ${n}<br>${v.toLocaleString()} MB`);
+      if (w > 120) el("text", { x: x + 8, y: y + 17, class: "lbl", style: "fill:var(--background)" }, svg, n);
+      x += sx(v);
+    });
+    el("text", { x: x + 8, y: y + 17, class: "lbl" }, svg, (total / 1000).toFixed(2) + " GB");
+  });
+}
+
+// ---------------------------------------------------------------- CPU timeline
+{
+  const svg = document.getElementById("cpu");
+  const L = [[0,1.39],[5,3.76],[10,3.3],[15,2.46],[21,3.96],[26,1.4],[31,3.99],[36,2.96],[41,1.82],[46,3.34],[52,3.1],[57,3.28],[62,1.74],[67,3.97],[72,3.33],[77,1.9],[83,3.03],[88,3.66],[93,3.54],[98,2.03],[103,2.41],[108,3.81],[114,3.2],[119,3.84],[124,3.97],[129,3.21],[134,3.97],[139,2.4],[145,3.48]];
+  const C = [[0,0.86],[5,1.3],[10,0.01],[15,0.01],[20,0.52],[26,0.13],[31,0.69],[36,0.02],[41,0.1],[46,0.34],[51,0.01],[56,0.87],[61,0.1],[66,0.01],[72,0.34],[77,0.02],[82,0.33],[87,0.68],[92,0.02],[97,0.35],[102,0.01],[107,1.44],[113,0.09],[118,0.01],[123,0.39],[128,0.05],[133,0.85],[138,0.49],[143,0.01],[148,0.01],[153,0.1],[159,0.53],[164,0.25],[169,0.51],[174,0.27],[179,0.05],[184,0.6],[189,0.11]];
+  const x0 = 34, y0 = 190, W = 600, H = 176, sx = t => x0 + t / 195 * W, sy = v => y0 - v / 4 * H;
+  for (const g of [0, 1, 2, 3, 4]) { el("line", { x1: x0, x2: x0 + W, y1: sy(g), y2: sy(g), class: "grid" }, svg); el("text", { x: x0 - 8, y: sy(g) + 4, "text-anchor": "end" }, svg, g); }
+  for (const t of [0, 30, 60, 90, 120, 150, 180]) el("text", { x: sx(t), y: y0 + 16, "text-anchor": "middle" }, svg, t + " s");
+  const line = (pts, color, name) => {
+    el("polyline", { points: pts.map(([t, v]) => `${sx(t + 2.5)},${sy(v)}`).join(" "), fill: "none", stroke: color, "stroke-width": 2, "stroke-linejoin": "round" }, svg);
+    const [t, v] = pts[pts.length - 1];
+    el("text", { x: sx(t + 2.5) + 6, y: sy(v) + 4, class: "lbl" }, svg, name);
+  };
+  line(L, "var(--lfm3)", "LFM3");
+  line(C, "var(--cascade)", "Cascade");
+  // crosshair
+  const cross = el("line", { y1: sy(4), y2: y0, stroke: "var(--muted-foreground)", "stroke-width": 1, opacity: 0 }, svg);
+  const hit = el("rect", { x: x0, y: sy(4), width: W, height: H, class: "hit" }, svg);
+  const near = (pts, t) => pts.reduce((a, b) => Math.abs(b[0] + 2.5 - t) < Math.abs(a[0] + 2.5 - t) ? b : a);
+  hit.addEventListener("mousemove", ev => {
+    const p = svg.createSVGPoint(); p.x = ev.clientX; p.y = ev.clientY; const q = p.matrixTransform(svg.getScreenCTM().inverse());
+    const t = (q.x - x0) / W * 195; cross.setAttribute("x1", q.x); cross.setAttribute("x2", q.x); cross.setAttribute("opacity", .5);
+    const l = t <= 150 ? near(L, t) : null, c = near(C, t);
+    tip.innerHTML = `<b>${Math.max(0, Math.round(t))} s</b><br>LFM3: ${l ? l[1].toFixed(2) + " cores" : "done"}<br>Cascade: ${c[1].toFixed(2)} cores`;
+    tip.style.opacity = 1; tip.style.left = Math.min(ev.clientX + 12, innerWidth - tip.offsetWidth - 8) + "px"; tip.style.top = (ev.clientY + 12) + "px";
+  });
+  hit.addEventListener("mouseleave", () => { tip.style.opacity = 0; cross.setAttribute("opacity", 0); });
+}
+
+// ---------------------------------------------------------------- per turn
+{
+  const turns = [
+    ["Hi Harold, tell me about yourself", 0.40, [0.36, 0, 1.58, 0.09]],
+    ["Thanks, that's all for now", 0.40, [0.21, 0, 2.27, 0.19]],
+    ["What time is it right now?", 0.81, [0.22, 6.66, 1.88, 0.28], true],
+    ["Origin of the name France?", 0.48, [0.42, 0, 0.93, 0.24]],
+    ["Weather in Berlin tomorrow?", 0.41, [0.32, 0, 2.65, 0.47]],
+    ["Biggest files in Downloads", 0.71, [0.52, 0, 3.08, 0.36]],
+    ["Who won the last World Cup?", 0.44, [0.34, 16.01, 2.64, 0.17], true],
+    ["How are you getting on?", 0.42, [0.22, 0, 0.97, 0.20]],
+    ["How are my tasks going?", 0.47, [0.21, 0, 4.76, 0.13]],
+    ["Never mind, forget it", 0.42, [0.24, 0, 2.95, 0.18]],
+  ];
+  const svg = document.getElementById("turns");
+  const x0 = 200, W = 440, CAP = 6, sx = v => Math.min(v, CAP) / CAP * W, rowH = 44;
+  for (const g of [0, 1, 2, 3, 4, 5, 6]) { el("line", { x1: x0 + sx(g), x2: x0 + sx(g), y1: 0, y2: turns.length * rowH, class: "grid" }, svg); el("text", { x: x0 + sx(g), y: turns.length * rowH + 16, "text-anchor": "middle" }, svg, g + (g === 6 ? "+ s" : "")); }
+  const segs = [["Parakeet", "var(--asr)", 1], ["Waiting for warm-up", "var(--muted-foreground)", 0.45], ["Claude", "var(--claude)", 1], ["Silencio-2", "var(--tts)", 1]];
+  const tbl = document.getElementById("tbl");
+  tbl.innerHTML = "<tr><th>Turn</th><th>LFM3</th><th>Parakeet</th><th>Warm-up wait</th><th>Claude</th><th>Silencio-2</th><th>Cascade total</th></tr>";
+  turns.forEach(([name, lfm, parts, warm], i) => {
+    const y = i * rowH + 6;
+    el("text", { x: x0 - 10, y: y + 18, "text-anchor": "end", class: "lbl" }, svg, (warm ? "⏳ " : "") + name);
+    const b1 = bar(svg, x0, y, sx(lfm), 12, "var(--lfm3)", true);
+    hover(b1, `<b>${name}</b><br>LFM3: ${lfm.toFixed(2)} s`);
+    el("text", { x: x0 + sx(lfm) + 6, y: y + 10 }, svg, lfm.toFixed(2));
+    let acc = 0; const total = parts.reduce((s, v) => s + v, 0);
+    const last = parts.map((v, j) => v > 0 ? j : -1).reduce((a, b) => Math.max(a, b));
+    parts.forEach((v, j) => {
+      if (v <= 0 || acc >= CAP) return;
+      const xa = x0 + sx(acc), w = sx(acc + v) - sx(acc) - (j < last ? 2 : 0);
+      const b = bar(svg, xa, y + 15, Math.max(w, 1.5), 12, segs[j][1], j === last && acc + v <= CAP, segs[j][2]);
+      hover(b, `<b>${name}</b><br>${segs[j][0]}: ${v.toFixed(2)} s<br>Cascade total: ${total.toFixed(2)} s`);
+      acc += v;
+    });
+    el("text", { x: x0 + sx(total) + 6, y: y + 25, class: total > CAP ? "lbl" : "" }, svg, total.toFixed(2) + (total > CAP ? " s ›" : ""));
+    tbl.insertAdjacentHTML("beforeend", `<tr><td>${name}</td><td>${lfm.toFixed(2)}</td>${parts.map(v => `<td>${v.toFixed(2)}</td>`).join("")}<td>${total.toFixed(2)}</td></tr>`);
+  });
+}
+</script>
+</body>
+</html>

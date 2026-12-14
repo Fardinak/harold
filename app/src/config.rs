@@ -19,7 +19,12 @@ pub struct Config {
     /// Folder for the conversation log and llama-server's output. `~` is expanded.
     pub log_dir: String,
     pub server: ServerConfig,
+    /// How Harold hears, thinks and speaks.
+    pub pipeline: Pipeline,
     pub audio: AudioConfig,
+    pub tts: TtsConfig,
+    pub asr: AsrConfig,
+    pub brain: BrainConfig,
     pub vad: VadConfig,
     pub agent: AgentConfig,
     pub overlay: OverlayConfig,
@@ -32,7 +37,11 @@ impl Default for Config {
             start_paused: false,
             log_dir: "~/.local/state/harold".into(),
             server: Default::default(),
+            pipeline: Pipeline::Lfm3,
             audio: Default::default(),
+            tts: Default::default(),
+            asr: Default::default(),
+            brain: Default::default(),
             vad: Default::default(),
             agent: Default::default(),
             overlay: Default::default(),
@@ -109,6 +118,83 @@ pub struct AudioConfig {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self { input_device: None, output_device: None, mic_gain_db: 24.0, prebuffer_s: 0.8, speak: true, transcribe: true }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Pipeline {
+    /// LFM3-Audio on llama-server hears, chats and calls tools (`[server]`); `[tts]` picks the voice.
+    Lfm3,
+    /// Three steps: Parakeet hears (`[asr]`), Claude thinks (`[brain]`), Silencio-2 speaks (`[tts]`,
+    /// whose engine is then always Silencio-2). No llama-server.
+    Cascade,
+}
+
+/// Speech recognition for the cascade pipeline: a transcribe.cpp GGUF, run in-process.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct AsrConfig {
+    /// The model, e.g. parakeet-unified-en-0.6b-Q8_0.gguf from
+    /// https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf. `~` is expanded.
+    pub model: Option<String>,
+    /// CPU threads (0: the library's default).
+    pub threads: i32,
+}
+
+impl Default for AsrConfig {
+    fn default() -> Self {
+        Self { model: None, threads: 4 }
+    }
+}
+
+/// The conversation model for the cascade pipeline: a long-running command speaking Claude Code's
+/// stream-json protocol.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct BrainConfig {
+    /// Default: `claude -p --model haiku` in stream-json mode, without tools (see app/src/brain.rs).
+    pub command: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TtsEngine {
+    /// LFM3-Audio speaks its replies itself (its female voice: with tools offered it ignores the voice setting).
+    Lfm3,
+    /// LFM3-Audio only writes text and Silencio-2 speaks it, in-process with tract: male or
+    /// female voice, emotion and sound tags. Needs `model_dir`.
+    Silencio,
+}
+
+/// Who speaks Harold's replies.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct TtsConfig {
+    pub engine: TtsEngine,
+    /// Silencio-2 ONNX export (flow_prefill.onnx, flow_step.onnx, mimi_decode.onnx, tokenizer.json,
+    /// meta.json, voices/), made by eval/silencio2/scripts/export_onnx.py. `~` is expanded.
+    pub model_dir: Option<String>,
+    /// Silencio-2 voice: "male" (7127), "female" (3575) or another exported voice id.
+    pub voice: String,
+}
+
+impl Default for TtsConfig {
+    fn default() -> Self {
+        Self { engine: TtsEngine::Lfm3, model_dir: None, voice: "male".into() }
+    }
+}
+
+/// Load Silencio-2 if the config uses it.
+pub fn load_tts(cfg: &TtsConfig) -> Result<Option<crate::tts::Engine>> {
+    match cfg.engine {
+        TtsEngine::Lfm3 => Ok(None),
+        TtsEngine::Silencio => {
+            let dir = cfg.model_dir.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("set tts.model_dir in the config (or tts.engine = \"lfm3\"); see README.md")
+            })?;
+            Ok(Some(crate::tts::Engine::load(&expand(dir), &cfg.voice)?))
+        }
     }
 }
 

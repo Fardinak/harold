@@ -2,3 +2,4 @@ models/
 logs/
 *.wav
 target/
+__pycache__/
