@@ -1,0 +1,17 @@
+[project]
+name = "harold"
+version = "0.1.0"
+description = "Harold: a local live-voice front end (LFM3-Audio via llama.cpp realtime) for a personal agent"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.1",
+    "sounddevice>=0.5",
+    "websockets>=14",
+]
+
+[project.scripts]
+harold = "harold.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
