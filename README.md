@@ -98,6 +98,67 @@ and a reply in progress is cut off. Requests already handed to the agent keep ru
 answers, and normal notifications, are spoken when you wake him. Urgent notifications are spoken
 right away, with the overlay showing only while he talks.
 
+## Wake word: "Hey Harold" (prototype)
+
+With the wake word on, saying "Hey Harold" wakes a paused Harold, like `harold toggle`. It uses
+[Rustpotter](https://github.com/GiviMAD/rustpotter): a few recordings of **your** voice make a
+"wakeword reference", and the live mic is compared against them (MFCCs + dynamic time warping).
+There's no training and nothing leaves the machine. Because it matches your recordings, it
+recognizes you saying it, on the mic you recorded with.
+
+**The trade-off:** while paused, the mic stays **open** (the system's mic indicator stays on). Only
+the wake word detector hears it: no turn detection, transcription or model. It's off by default.
+
+Set it up once, sitting where you usually talk to Harold, with the mic he uses:
+
+```sh
+harold wake record            # say "Hey Harold" 8 times (--count N); clips go to wake.clips_dir
+harold wake build             # build the reference (wake.reference) from those clips
+harold wake test              # live score bar; ★ marks where he'd wake. Say it, and other things
+```
+
+Each clip is one voice-detector turn, trimmed to the speech and saved with the same mic chain
+(DC removal, gain) Harold hears. Clips outside 0.25–2.5 s are rejected and asked for again. Listen to
+them (`pw-play ~/.local/share/harold/wake/clips/wake_01.wav`), delete bad ones and run
+`harold wake build` again. To start over, delete the clips folder. `harold wake test FILE.wav …`
+runs the detector on recordings instead of the mic.
+
+Then turn it on, in the config or with `--wake-word` (`--no-wake-word` for one run without it):
+
+```toml
+[wake]
+enabled = true
+threshold = 0.6   # raise if he wakes on other words, lower if he misses you
+```
+
+| Key | Default | |
+|---|---|---|
+| `enabled` | `false` | listen for the wake word while paused |
+| `phrase` | `"Hey Harold"` | used in prompts and as the reference's name |
+| `reference` | `~/.local/share/harold/wake/hey_harold.rpw` | built by `harold wake build` |
+| `clips_dir` | `~/.local/share/harold/wake/clips` | where `record` writes and `build` reads |
+| `threshold` | `0.6` | score (0..1) that counts as the wake word |
+| `avg_threshold` | `0.2` | quick pre-check against the clips' average; 0 disables it |
+| `min_scores` | `5` | scores above the threshold (10 ms apart) needed before waking |
+
+How it behaves:
+
+- He only listens for it while **paused**. Once awake, your turns go through the usual detector.
+- It doesn't listen while he speaks (an urgent notification while paused), so he can't wake himself.
+- After a detection it ignores the wake word for 2 s, so one "Hey Harold" wakes him once.
+- **Pause after the wake word.** The detection lands ~0.3–0.5 s after you finish "Harold", so
+  "Hey Harold, what's the weather" in one breath may lose the start of the question.
+- In `--text` mode it's off (there's no mic).
+
+If it becomes a nuisance, switch it off in the running Harold without restarting him:
+
+```sh
+harold wake off       # until Harold restarts; `harold wake on` / `harold wake toggle`
+```
+
+This works even with `enabled = false`, as long as the reference existed when he started. Off, the
+mic closes while he's paused, as before.
+
 ## Control socket
 
 Other programs drive Harold through a Unix socket at `$XDG_RUNTIME_DIR/harold.sock` (mode 0600),
@@ -106,8 +167,9 @@ one JSON object per line each way:
 ```text
 {"cmd":"toggle"}   {"cmd":"pause"}   {"cmd":"resume"}   {"cmd":"status"}
 {"cmd":"notify","text":"Your build finished","source":"CI","urgent":false}
+{"cmd":"wake","on":false}   (the wake word until restart; without "on": toggle)
 → {"ok":true,"status":{"active":true,"listening":false,"responding":false,"speaking":false,
-                       "pending_announcements":0,"running_tasks":[]}}
+                       "pending_announcements":0,"running_tasks":[],"wake_word":false}}
 → {"ok":false,"error":"..."}
 ```
 
@@ -341,6 +403,9 @@ also told the request came from speech and to say what it understood if it seems
 - No interrupting Harold mid-reply (planned: an interrupt action in the UI → `response.cancel`).
 - Silero hears any voice as speech: a TV or someone else talking in the room opens a turn.
 - The delegated agent is read-only (see above): it can't write files or run commands yet.
+- The wake word (Rustpotter, matched to your recordings) is speaker- and mic-specific. In the
+  first live tests, ordinary speech scored about as high as "Hey Harold" (0.51–0.57), so expect
+  false wakes; `harold wake off` silences it. It can't interrupt Harold mid-reply.
 - English only for voice chat (model limit).
 - With `tts.engine = "lfm3"`, Harold's voice is the model's female voice: with tools offered, LFM3-Audio
   ignores the voice setting. Silencio-2 (above) has male and female voices.

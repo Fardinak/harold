@@ -271,6 +271,19 @@ impl Engine {
         Ok(chunks)
     }
 
+    /// Text to 24 kHz PCM16 with a fixed seed, for tests that need speech.
+    #[cfg(test)]
+    pub fn synthesize(&self, text: &str, seed: u64) -> Result<Vec<i16>> {
+        let mut out = vec![];
+        let mut rng = Rng(seed.wrapping_mul(2).wrapping_add(1)); // odd, and distinct per seed
+        for c in self.chunks(text)? {
+            self.speak(&c, &mut rng, &|| false, &mut |p| {
+                out.extend(p.iter().map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16))
+            })?;
+        }
+        Ok(out)
+    }
+
     /// Speak one chunk; every decoded 80 ms block goes to `on_audio`. Returns false if `stop` said
     /// to stop. The flow LM runs on this thread, the Mimi decoder on a second one.
     fn speak(&self, chunk: &Chunk, rng: &mut Rng, stop: &dyn Fn() -> bool, on_audio: &mut dyn FnMut(&[f32])) -> Result<bool> {

@@ -18,6 +18,7 @@ mod silero;
 mod transcriber;
 mod tts;
 mod ui;
+mod wake;
 mod wav;
 
 use std::io::Write;
@@ -74,6 +75,11 @@ enum Cmd {
     },
     /// Benchmark Harold with synthesized speech
     Bench(bench::BenchArgs),
+    /// Set up and test the wake word ("Hey Harold"): record clips, build, test
+    Wake {
+        #[command(subcommand)]
+        what: wake::WakeCmd,
+    },
     /// Show the config's location, the effective config, or its JSON Schema
     Config {
         #[command(subcommand)]
@@ -160,6 +166,12 @@ struct RunArgs {
     /// Live mic level and what the voice detector does; no server needed
     #[arg(long)]
     mic_check: bool,
+    /// Wake a paused Harold with the wake word (keeps the mic open while paused)
+    #[arg(long, conflicts_with = "no_wake_word")]
+    wake_word: bool,
+    /// Start with the wake word off (overrides wake.enabled; `harold wake on` turns it on)
+    #[arg(long)]
+    no_wake_word: bool,
 }
 
 impl RunArgs {
@@ -225,6 +237,12 @@ impl RunArgs {
         if let Some(v) = &self.output_device {
             c.audio.output_device = Some(v.clone());
         }
+        if self.wake_word {
+            c.wake.enabled = true;
+        }
+        if self.no_wake_word {
+            c.wake.enabled = false;
+        }
         Ok(())
     }
 }
@@ -259,6 +277,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
         None => return run(cfg, cli.run).await,
         Some(Cmd::Run(args)) => return run(cfg, args).await,
         Some(Cmd::Bench(args)) => return bench::run(cfg, args).await,
+        Some(Cmd::Wake { what: wake::WakeCmd::On }) => req(ipc::Request::Wake { on: Some(true) }),
+        Some(Cmd::Wake { what: wake::WakeCmd::Off }) => req(ipc::Request::Wake { on: Some(false) }),
+        Some(Cmd::Wake { what: wake::WakeCmd::Toggle }) => req(ipc::Request::Wake { on: None }),
+        Some(Cmd::Wake { what }) => return wake::run(&cfg, what).await,
         Some(Cmd::Config { .. }) => {
             cfg.agent.command.get_or_insert_with(agent::default_agent_cmd);
             print!("{}", toml::to_string_pretty(&cfg)?);
@@ -275,6 +297,13 @@ async fn dispatch(cli: Cli) -> Result<()> {
     match r {
         ipc::Request::Status => println!("{}", serde_json::to_string_pretty(&st)?),
         ipc::Request::Notify { .. } => println!("Harold got it."),
+        ipc::Request::Wake { .. } => match st["wake_word"].as_bool() {
+            Some(on) => println!("The wake word is {} (until Harold restarts).", if on { "on" } else { "off" }),
+            None => anyhow::bail!(
+                "Harold has no wake word: he's in --text mode, or had no reference when he started \
+                 (`harold wake record`, `harold wake build`, then restart him)"
+            ),
+        },
         _ => println!("Harold is {}.", if st["active"] == true { "active" } else { "paused" }),
     }
     Ok(())
@@ -378,7 +407,8 @@ async fn converse_cascade(cfg: &Config, text: bool, ui: Arc<UiState>, ctl_rx: mp
             log_dir: Some(cfg.log_dir()),
         },
         parts.asr, parts.brain, parts.speech, speaker, tasks, mic, ui, None,
-    );
+    )
+    .with_wake(load_wake(cfg, voice)?);
     let inputs = cascade::Inputs {
         mic: mic_rx, text: text_rx, heard: parts.heard, brain: parts.brain_events, spoken: parts.spoken,
         finished, control: ctl_rx,
@@ -465,7 +495,8 @@ async fn converse(cfg: &Config, text: bool, ui: Arc<UiState>, ctl_rx: mpsc::Rece
             speech,
         },
         tasks, speaker, mic, transcriber, ui, None,
-    );
+    )
+    .with_wake(load_wake(cfg, voice)?);
     let inputs = session::Inputs { events, mic: mic_rx, text: text_rx, transcripts, finished, control: ctl_rx, spoken };
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
@@ -476,6 +507,28 @@ async fn converse(cfg: &Config, text: bool, ui: Arc<UiState>, ctl_rx: mpsc::Rece
         }
         _ = sigterm.recv() => Ok(()), // systemctl stop
     }
+}
+
+/// The wake word detector, unless Harold is in --text mode. It's loaded even when wake.enabled is
+/// off (if there's a reference), so `harold wake on` can turn it on without a restart.
+fn load_wake(cfg: &Config, voice: bool) -> Result<Option<wake::WakeWord>> {
+    let w = &cfg.wake;
+    if !voice || (!w.enabled && !config::expand(&w.reference).exists()) {
+        return Ok(None);
+    }
+    let mut ww = match wake::WakeWord::load(w) {
+        Ok(ww) => ww,
+        Err(e) if !w.enabled => {
+            log::warn!("wake word unavailable: {e:#}");
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    ww.on = w.enabled;
+    if ww.on {
+        log::info!("wake word \"{}\" on: the mic stays open while paused", ww.name);
+    }
+    Ok(Some(ww))
 }
 
 /// Live meter: level, noise floor, and when the VAD would open/close your turn.

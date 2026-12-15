@@ -22,6 +22,7 @@ use crate::realtime::{decode_audio, Events, Realtime};
 use crate::transcriber::{asks_to_cancel, Transcriber};
 use crate::tts::{Sentences, Speech, Spoken};
 use crate::ui::{Mode, UiState};
+use crate::wake::WakeWord;
 
 /// LFM3-Audio is trained on the exact phrase "Respond with function calls, and interleaved text and
 /// audio.\n\nList of tools:" right before the <tools> block. A persona prompt without it made the
@@ -177,6 +178,8 @@ pub enum Control {
     /// Have Harold tell the user something. Urgent ones are spoken even while paused.
     Notify { text: String, source: Option<String>, urgent: bool },
     Status(oneshot::Sender<Status>),
+    /// Turn the wake word on or off (None: toggle).
+    Wake(Option<bool>),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -187,6 +190,7 @@ pub struct Status {
     pub speaking: bool,   // audio is playing (or just played)
     pub pending_announcements: usize,
     pub running_tasks: Vec<String>,
+    pub wake_word: Option<bool>, // None: no wake word detector (--text mode, or no reference)
 }
 
 /// What happened, for observers such as the benchmark.
@@ -255,6 +259,7 @@ pub struct Harold {
     audio_samples: usize,
     sentences: Sentences, // the reply's text, cut into sentences for Silencio-2
     acks: usize,          // which stock acknowledgement Harold said last
+    wake: Option<WakeWord>, // listens for the wake word while paused
 }
 
 async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
@@ -293,7 +298,14 @@ impl Harold {
             audio_samples: 0,
             sentences: Sentences::default(),
             acks: 0,
+            wake: None,
         }
+    }
+
+    /// Listen for the wake word while paused (the mic then stays open while paused).
+    pub fn with_wake(mut self, wake: Option<WakeWord>) -> Self {
+        self.wake = wake;
+        self
     }
 
     fn say(&self, text: &str) {
@@ -329,6 +341,7 @@ impl Harold {
         self.configure();
         if self.cfg.start_paused {
             self.say("⏸  Harold is paused: `harold toggle` (or your shortcut) wakes him.\n");
+            self.open_for_wake();
         } else {
             self.resume();
         }
@@ -423,6 +436,7 @@ impl Harold {
                 self.pending_announcements.push_back(Announcement { msg, urgent });
                 self.try_announce();
             }
+            Control::Wake(on) => self.set_wake(on),
             Control::Status(reply) => {
                 let _ = reply.send(self.status());
             }
@@ -437,6 +451,7 @@ impl Harold {
             speaking: self.talking(),
             pending_announcements: self.pending_announcements.len(),
             running_tasks: self.tasks.running().iter().map(|t| t.request.clone()).collect(),
+            wake_word: self.wake.as_ref().map(|w| w.on),
         }
     }
 
@@ -462,7 +477,9 @@ impl Harold {
             return;
         }
         self.active = false;
-        if let Some(mic) = &self.mic {
+        if self.wake_on() {
+            self.open_for_wake();
+        } else if let Some(mic) = &self.mic {
             if let Err(e) = mic.set_open(false) {
                 log::error!("{e:#}");
             }
@@ -490,11 +507,68 @@ impl Harold {
         self.say("⏸  Harold is paused.\n");
     }
 
+    fn wake_on(&self) -> bool {
+        self.wake.as_ref().is_some_and(|w| w.on)
+    }
+
+    /// `harold wake on|off|toggle`: until Harold restarts. While paused, the mic opens or closes with it.
+    fn set_wake(&mut self, on: Option<bool>) {
+        let Some(w) = &mut self.wake else { return };
+        let on = on.unwrap_or(!w.on);
+        if on == w.on {
+            return;
+        }
+        w.on = on;
+        let line = format!("👂 The wake word \"{}\" is {}.\n", w.name, if on { "on" } else { "off" });
+        self.say(&line);
+        if self.active {
+            return;
+        }
+        if on {
+            self.open_for_wake();
+        } else if let Some(mic) = &self.mic {
+            if let Err(e) = mic.set_open(false) {
+                log::error!("{e:#}");
+            }
+        }
+    }
+
+    /// While paused with the wake word on: keep the mic open so the detector hears it.
+    fn open_for_wake(&mut self) {
+        if !self.wake_on() {
+            return;
+        }
+        if let (Some(w), Some(mic)) = (&mut self.wake, &self.mic) {
+            w.reset();
+            if let Err(e) = mic.set_open(true) {
+                log::error!("wake word: {e:#}");
+            }
+        }
+    }
+
+    /// Paused: only the wake word detector hears the mic. It doesn't listen while Harold speaks
+    /// (an urgent announcement), so he can't wake himself.
+    fn listen_for_wake(&mut self, frame: &[i16]) {
+        let busy = self.responding || self.talking();
+        let Some(w) = self.wake.as_mut().filter(|w| w.on) else { return };
+        if busy {
+            w.reset();
+            return;
+        }
+        if let Some(d) = w.feed(frame) {
+            let line = format!("👂 \"{}\" (score {:.2})\n", w.name, d.score);
+            self.say(&line);
+            self.resume();
+        }
+    }
+
     // ------------------------------------------------------------ input
 
     fn on_mic(&mut self, frame: Frame) {
         if !self.active {
-            return; // frames still in flight after the mic closed
+            // the wake word, or frames still in flight after the mic closed
+            self.listen_for_wake(&frame);
+            return;
         }
         // half-duplex: ignore the mic while Harold talks (and briefly after) so he can't hear himself
         if self.responding || self.talking() {

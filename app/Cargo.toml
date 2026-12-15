@@ -32,3 +32,5 @@ toml = "0.8"
 tract-onnx = "0.23"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wgpu = "25"
+# vendored with its candle-based models switched off: see vendor/rustpotter/HAROLD.md
+rustpotter = { path = "vendor/rustpotter", default-features = false }

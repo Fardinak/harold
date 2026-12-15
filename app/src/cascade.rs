@@ -23,6 +23,7 @@ use crate::silero::SileroModel;
 use crate::transcriber::asks_to_cancel;
 use crate::tts::{Sentences, Speech, Spoken};
 use crate::ui::{Mode, UiState};
+use crate::wake::WakeWord;
 
 /// Said by Harold himself when Claude asks for a lookup without a word first.
 const ACKS: [&str; 5] = ["Sure, one sec.", "On it.", "Let me find out.", "Give me a moment.", "Sure, let me check."];
@@ -82,6 +83,7 @@ pub struct Cascade {
     actions: ActionFilter,
     sentences: Sentences,
     text_open: bool,
+    wake: Option<WakeWord>, // listens for the wake word while paused
 }
 
 async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
@@ -115,7 +117,14 @@ impl Cascade {
             actions: ActionFilter::default(),
             sentences: Sentences::default(),
             text_open: false,
+            wake: None,
         }
+    }
+
+    /// Listen for the wake word while paused (the mic then stays open while paused).
+    pub fn with_wake(mut self, wake: Option<WakeWord>) -> Self {
+        self.wake = wake;
+        self
     }
 
     fn say(&self, text: &str) {
@@ -139,6 +148,7 @@ impl Cascade {
         }
         if self.cfg.start_paused {
             self.say("⏸  Harold is paused: `harold toggle` (or your shortcut) wakes him.\n");
+            self.open_for_wake();
         } else {
             self.resume();
         }
@@ -209,6 +219,7 @@ impl Cascade {
                 self.pending_announcements.push_back(Announcement { msg, urgent });
                 self.try_announce().await;
             }
+            Control::Wake(on) => self.set_wake(on),
             Control::Status(reply) => {
                 let _ = reply.send(Status {
                     active: self.active,
@@ -217,6 +228,7 @@ impl Cascade {
                     speaking: self.talking(),
                     pending_announcements: self.pending_announcements.len(),
                     running_tasks: self.tasks.running().iter().map(|t| t.request.clone()).collect(),
+                    wake_word: self.wake.as_ref().map(|w| w.on),
                 });
             }
         }
@@ -241,7 +253,9 @@ impl Cascade {
             return;
         }
         self.active = false;
-        if let Some(mic) = &self.mic {
+        if self.wake_on() {
+            self.open_for_wake();
+        } else if let Some(mic) = &self.mic {
             if let Err(e) = mic.set_open(false) {
                 log::error!("{e:#}");
             }
@@ -261,10 +275,66 @@ impl Cascade {
         self.say("⏸  Harold is paused.\n");
     }
 
+    fn wake_on(&self) -> bool {
+        self.wake.as_ref().is_some_and(|w| w.on)
+    }
+
+    /// `harold wake on|off|toggle`: until Harold restarts. While paused, the mic opens or closes with it.
+    fn set_wake(&mut self, on: Option<bool>) {
+        let Some(w) = &mut self.wake else { return };
+        let on = on.unwrap_or(!w.on);
+        if on == w.on {
+            return;
+        }
+        w.on = on;
+        let line = format!("👂 The wake word \"{}\" is {}.\n", w.name, if on { "on" } else { "off" });
+        self.say(&line);
+        if self.active {
+            return;
+        }
+        if on {
+            self.open_for_wake();
+        } else if let Some(mic) = &self.mic {
+            if let Err(e) = mic.set_open(false) {
+                log::error!("{e:#}");
+            }
+        }
+    }
+
+    /// While paused with the wake word on: keep the mic open so the detector hears it.
+    fn open_for_wake(&mut self) {
+        if !self.wake_on() {
+            return;
+        }
+        if let (Some(w), Some(mic)) = (&mut self.wake, &self.mic) {
+            w.reset();
+            if let Err(e) = mic.set_open(true) {
+                log::error!("wake word: {e:#}");
+            }
+        }
+    }
+
+    /// Paused: only the wake word detector hears the mic. It doesn't listen while Harold speaks
+    /// (an urgent announcement), so he can't wake himself.
+    fn listen_for_wake(&mut self, frame: &[i16]) {
+        let busy = self.responding || self.talking();
+        let Some(w) = self.wake.as_mut().filter(|w| w.on) else { return };
+        if busy {
+            w.reset();
+            return;
+        }
+        if let Some(d) = w.feed(frame) {
+            let line = format!("👂 \"{}\" (score {:.2})\n", w.name, d.score);
+            self.say(&line);
+            self.resume();
+        }
+    }
+
     // ------------------------------------------------------------ input
 
     fn on_mic(&mut self, frame: Frame) {
         if !self.active {
+            self.listen_for_wake(&frame);
             return;
         }
         // half-duplex: ignore the mic while Harold thinks or talks, so he can't hear himself

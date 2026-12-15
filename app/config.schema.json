@@ -136,6 +136,22 @@
           "$ref": "#/definitions/VadConfig"
         }
       ]
+    },
+    "wake": {
+      "default": {
+        "avg_threshold": 0.2,
+        "clips_dir": "~/.local/share/harold/wake/clips",
+        "enabled": false,
+        "min_scores": 5,
+        "phrase": "Hey Harold",
+        "reference": "~/.local/share/harold/wake/hey_harold.rpw",
+        "threshold": 0.6
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/WakeConfig"
+        }
+      ]
     }
   },
   "additionalProperties": false,
@@ -531,6 +547,52 @@
           ]
         }
       ]
+    },
+    "WakeConfig": {
+      "description": "Wake a paused Harold by saying the wake word (Rustpotter, matched against your own recordings).",
+      "type": "object",
+      "properties": {
+        "avg_threshold": {
+          "description": "Quick pre-check against the clips' average (0..1); 0 disables it.",
+          "default": 0.2,
+          "type": "number",
+          "format": "double"
+        },
+        "clips_dir": {
+          "description": "Where `harold wake record` puts the clips and `harold wake build` reads them. `~` is expanded.",
+          "default": "~/.local/share/harold/wake/clips",
+          "type": "string"
+        },
+        "enabled": {
+          "description": "Listen for the wake word while paused. The mic then stays open (its indicator stays on) while Harold is paused; only the wake word detector hears it.",
+          "default": false,
+          "type": "boolean"
+        },
+        "min_scores": {
+          "description": "Scores above the threshold needed (10 ms apart) before he wakes; filters short noises.",
+          "default": 5,
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "phrase": {
+          "description": "The phrase, for prompts and the reference's name.",
+          "default": "Hey Harold",
+          "type": "string"
+        },
+        "reference": {
+          "description": "The wake word reference built by `harold wake build`. `~` is expanded.",
+          "default": "~/.local/share/harold/wake/hey_harold.rpw",
+          "type": "string"
+        },
+        "threshold": {
+          "description": "Score (0..1) that counts as the wake word. Raise it if he wakes on other words, lower it if he misses you; `harold wake test` shows the scores.",
+          "default": 0.6,
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

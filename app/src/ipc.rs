@@ -7,11 +7,12 @@
 //! ```text
 //! {"cmd":"toggle"}  {"cmd":"pause"}  {"cmd":"resume"}  {"cmd":"status"}
 //! {"cmd":"notify","text":"Your build finished","source":"CI","urgent":false}
+//! {"cmd":"wake","on":false}   (the wake word, until Harold restarts; without "on": toggle)
 //! → {"ok":true,"status":{"active":true,"listening":false,...}}
 //! → {"ok":false,"error":"..."}
 //! ```
 //!
-//! `harold toggle|pause|resume|status|notify` are clients for it.
+//! `harold toggle|pause|resume|status|notify` and `harold wake on|off|toggle` are clients for it.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,11 @@ pub enum Request {
         source: Option<String>,
         #[serde(default)]
         urgent: bool,
+    },
+    /// Turn the wake word on or off (None: toggle) until Harold restarts.
+    Wake {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<bool>,
     },
 }
 
@@ -115,6 +121,7 @@ async fn apply(req: Request, control: &mpsc::Sender<Control>) -> Result<Value> {
         Request::Pause => Some(Control::Pause),
         Request::Resume => Some(Control::Resume),
         Request::Status => None,
+        Request::Wake { on } => Some(Control::Wake(on)),
         Request::Notify { text, source, urgent } => {
             if text.trim().is_empty() {
                 bail!("notify needs some text");

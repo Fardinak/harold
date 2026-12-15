@@ -29,6 +29,7 @@ pub struct Config {
     pub agent: AgentConfig,
     pub overlay: OverlayConfig,
     pub socket: SocketConfig,
+    pub wake: WakeConfig,
 }
 
 impl Default for Config {
@@ -46,6 +47,7 @@ impl Default for Config {
             agent: Default::default(),
             overlay: Default::default(),
             socket: Default::default(),
+            wake: Default::default(),
         }
     }
 }
@@ -290,6 +292,42 @@ impl Default for OverlayConfig {
 pub struct SocketConfig {
     /// Default: `$XDG_RUNTIME_DIR/harold.sock`.
     pub path: Option<String>,
+}
+
+/// Wake a paused Harold by saying the wake word (Rustpotter, matched against your own recordings).
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct WakeConfig {
+    /// Listen for the wake word while paused. The mic then stays open (its indicator stays on)
+    /// while Harold is paused; only the wake word detector hears it.
+    pub enabled: bool,
+    /// The phrase, for prompts and the reference's name.
+    pub phrase: String,
+    /// The wake word reference built by `harold wake build`. `~` is expanded.
+    pub reference: String,
+    /// Where `harold wake record` puts the clips and `harold wake build` reads them. `~` is expanded.
+    pub clips_dir: String,
+    /// Score (0..1) that counts as the wake word. Raise it if he wakes on other words, lower it
+    /// if he misses you; `harold wake test` shows the scores.
+    pub threshold: f64,
+    /// Quick pre-check against the clips' average (0..1); 0 disables it.
+    pub avg_threshold: f64,
+    /// Scores above the threshold needed (10 ms apart) before he wakes; filters short noises.
+    pub min_scores: usize,
+}
+
+impl Default for WakeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            phrase: "Hey Harold".into(),
+            reference: "~/.local/share/harold/wake/hey_harold.rpw".into(),
+            clips_dir: "~/.local/share/harold/wake/clips".into(),
+            threshold: 0.6, // synthesized test: the wake word peaked 0.68-0.70, other phrases <= 0.54
+            avg_threshold: 0.2,
+            min_scores: 5,
+        }
+    }
 }
 
 impl Config {
