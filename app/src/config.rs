@@ -268,7 +268,7 @@ impl Default for AgentConfig {
 pub enum OverlayStyle {
     /// Glowing wavy lines, bottom centre.
     Waves,
-    /// A glowing orb, bottom right.
+    /// A glowing orb. It starts bottom right; drag it where you like.
     Orb,
     /// No overlay.
     None,
