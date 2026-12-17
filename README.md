@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/orb.png" alt="Harold's orb: a sphere of blue and pink dots on black" width="640">
+  <img src="assets/orb.png" alt="Harold's orb, a sphere of blue and pink dots, saying: Hey, I'm Harold!" width="420">
 </p>
 
 # Harold
@@ -83,7 +83,7 @@ when a line is full it moves up and fades. If you cut him off, the words he neve
 In the cascade pipeline your own words show too, dimmer, about a second behind you; LFM3 only
 transcribes you after his reply, so there they're left out. The last line goes 3 seconds after he stops.
 
-![Harold's words under the orb, and yours, dimmer](assets/text.png)
+![Your words under the orb, dimmed, and then Harold's as he says them](assets/text.png)
 
 The `waves` overlay has neither.
 
