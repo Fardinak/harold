@@ -3,7 +3,7 @@
   "./target/release/harold",
   "bench",
   "--config",
-  "/tmp/claude-1000/-home-fardin-Projects-harold/8a3da689-66b8-4466-8c98-e15b73011c12/scratchpad/harold-silencio.toml",
+  "harold-silencio.toml",
   "--pipeline",
   "lfm3",
   "--tts",

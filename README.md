@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/orb.png" alt="Harold's orb: a sphere of blue and pink dots on black" width="640">
+</p>
+
 # Harold
 
 A local, live voice front end for a personal agent. Harold listens, chats, and hands real work to a
@@ -33,10 +37,18 @@ cd ..
 cd app && cargo build --release
 ```
 
+On Arch, `packaging/PKGBUILD` builds the latest commit and installs it, with the systemd service and a
+launcher entry that does `harold toggle`:
+
+```sh
+cd packaging && makepkg -si
+systemctl --user enable --now harold
+```
+
 ## Run
 
 Harold is one program (`app/`): it starts `llama-server` itself (or uses one already on the
-configured port), talks, and shows a floating animation at the bottom of the screen while active.
+configured port), talks, and shows a floating animation while active (`overlay.style`: waves or an orb).
 
 ```sh
 cd app && cargo build --release
@@ -49,6 +61,14 @@ Flags override the config for one run: `--paused`/`--active`, `--prebuffer`, `--
 `--vad-end-ms`, `--mic-gain`, `--agent-cmd "..."`, `--overlay waves|orb|none`, `--no-server`,
 `--gpu`, `-v` to log protocol events. `harold --help` lists them all.
 
+### The orb
+
+- **Drag** him anywhere on the screen. He stays there, remembered per screen in
+  `~/.local/state/harold/orb.json`, and scatters in from the edges nearest to that spot.
+- **Click** him while he's talking to interrupt (or `harold interrupt`). He stops and listens.
+
+Clicks anywhere but on the orb pass through to what's underneath.
+
 ## Config
 
 `~/.config/harold/config.toml` (`harold config path`). Every key is optional; `harold config show`
@@ -58,21 +78,23 @@ with `harold config schema > app/config.schema.json` whenever `app/src/config.rs
 complete it. The minimum is the model:
 
 ```toml
-#:schema /home/fardin/Projects/harold/app/config.schema.json
+#:schema /path/to/harold/app/config.schema.json
 start_paused = true
 
 [server]
-model = "/home/fardin/Projects/harold/models/LFM3-Audio-2B-Q4_K_M.gguf"
-mmproj = "/home/fardin/Projects/harold/models/mmproj-LFM3-Audio-2B-Q8_0.gguf"
+model = "~/harold/models/LFM3-Audio-2B-Q4_K_M.gguf"
+mmproj = "~/harold/models/mmproj-LFM3-Audio-2B-Q8_0.gguf"
 
 [vad]
-silero_model = "/home/fardin/Projects/harold/models/silero_vad.onnx"
+silero_model = "~/harold/models/silero_vad.onnx"
 ```
 
 Logs (the conversation log and llama-server's output) go to `log_dir`, default
 `~/.local/state/harold`.
 
 ## Service and shortcut
+
+(With the Arch package, skip the first block: only `systemctl --user enable --now harold`.)
 
 Harold runs as a systemd user service, started with the graphical session, and starts paused: the
 mic is closed and nothing is drawn until you wake him.
@@ -90,7 +112,7 @@ model loaded (about 1.2 GB) so waking him is instant.
 The shortcut, in `~/.config/hypr/custom/keybinds.lua`:
 
 ```lua
-hl.bind("SUPER + Escape", hl.dsp.exec_cmd("/home/fardin/.local/bin/harold toggle"), { description = "Harold: toggle listening" })
+hl.bind("SUPER + Escape", hl.dsp.exec_cmd("harold toggle"), { description = "Harold: toggle listening" })
 ```
 
 **Paused** means: the mic is closed (the system's mic indicator goes out), the overlay fades out,
@@ -165,7 +187,7 @@ Other programs drive Harold through a Unix socket at `$XDG_RUNTIME_DIR/harold.so
 one JSON object per line each way:
 
 ```text
-{"cmd":"toggle"}   {"cmd":"pause"}   {"cmd":"resume"}   {"cmd":"status"}
+{"cmd":"toggle"}   {"cmd":"pause"}   {"cmd":"resume"}   {"cmd":"interrupt"}   {"cmd":"status"}
 {"cmd":"notify","text":"Your build finished","source":"CI","urgent":false}
 {"cmd":"wake","on":false}   (the wake word until restart; without "on": toggle)
 → {"ok":true,"status":{"active":true,"listening":false,"responding":false,"speaking":false,
@@ -173,7 +195,7 @@ one JSON object per line each way:
 → {"ok":false,"error":"..."}
 ```
 
-The CLI wraps it: `harold toggle|pause|resume|status` and
+The CLI wraps it: `harold toggle|pause|resume|interrupt|status` and
 `harold notify "Your build finished" --source CI [--urgent]`. A notification is phrased to the
 model as `[A message from CI: …] Tell the user about it briefly and naturally.`, so Harold says it
 in his own words. The socket also keeps a second Harold from starting.
@@ -206,11 +228,11 @@ mic ─▶ Silero VAD ─▶ Parakeet (transcribe.cpp, in-process, streaming)
 pipeline = "cascade"
 
 [asr]
-model = "/home/fardin/.t3/userdata/speech/models/parakeet-unified-en-0.6b-Q8_0.gguf"
+model = "~/harold/models/parakeet-unified-en-0.6b-Q8_0.gguf"
 threads = 4
 
 [tts]
-model_dir = "/home/fardin/Projects/harold/models/silencio2"
+model_dir = "~/harold/models/silencio2"
 voice = "male"
 ```
 
@@ -237,7 +259,7 @@ about 6× faster than real time and adds about 1.5 cores and 230 MB of RAM while
 ```toml
 [tts]
 engine = "silencio"                                  # or "lfm3" (default)
-model_dir = "/home/fardin/Projects/harold/models/silencio2"
+model_dir = "~/harold/models/silencio2"
 voice = "male"                                       # "male" (7127), "female" (3575) or a voice id
 ```
 
@@ -400,7 +422,7 @@ also told the request came from speech and to say what it understood if it seems
 
 ## Known limits (prototype)
 
-- No interrupting Harold mid-reply (planned: an interrupt action in the UI → `response.cancel`).
+- You can't interrupt Harold by talking over him (the mic is ignored while he speaks): click the orb.
 - Silero hears any voice as speech: a TV or someone else talking in the room opens a turn.
 - The delegated agent is read-only (see above): it can't write files or run commands yet.
 - The wake word (Rustpotter, matched to your recordings) is speaker- and mic-specific. In the

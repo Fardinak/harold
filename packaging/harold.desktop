@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Harold
+GenericName=Voice Assistant
+Comment=Wake Harold, or pause him if he's listening
+Exec=harold toggle
+Icon=harold
+Terminal=false
+StartupNotify=false
+Categories=Utility;
+Keywords=voice;assistant;speech;ai;
