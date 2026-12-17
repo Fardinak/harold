@@ -2,9 +2,11 @@
 //! The levels are lock-free: the audio threads write them in real time and the overlay reads
 //! them every frame. Visibility uses a condvar so a hidden overlay can sleep.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+use crate::captions::Feed;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
@@ -23,6 +25,11 @@ pub struct UiState {
     last_sound_ms: AtomicU64, // ms since epoch + 1 of the last audible speaker block; 0 = never
     visible: Mutex<bool>,     // overlay shown (Harold active, or speaking while paused)
     visible_cv: Condvar,
+    wake: AtomicU8,           // 0: no wake word detector, 1: off, 2: on
+    show_text: AtomicBool,    // the line of text under the orb
+    captions_wanted: AtomicBool, // an overlay that shows text is running
+    played: AtomicU64,        // samples the speaker has played, ever
+    captions: Mutex<Feed>,
 }
 
 impl Default for UiState {
@@ -36,6 +43,11 @@ impl Default for UiState {
             last_sound_ms: AtomicU64::new(0),
             visible: Mutex::new(false),
             visible_cv: Condvar::new(),
+            wake: AtomicU8::new(0),
+            show_text: AtomicBool::new(true),
+            captions_wanted: AtomicBool::new(false),
+            played: AtomicU64::new(0),
+            captions: Mutex::new(Feed::default()),
         }
     }
 }
@@ -93,6 +105,46 @@ impl UiState {
         while !*g {
             g = self.visible_cv.wait(g).unwrap();
         }
+    }
+
+    /// The wake word: None without a detector, else whether it's on.
+    pub fn set_wake(&self, on: Option<bool>) {
+        self.wake.store(on.map_or(0, |on| 1 + on as u8), Relaxed);
+    }
+    pub fn wake(&self) -> Option<bool> {
+        match self.wake.load(Relaxed) {
+            0 => None,
+            w => Some(w == 2),
+        }
+    }
+
+    pub fn set_show_text(&self, on: bool) {
+        self.show_text.store(on, Relaxed);
+    }
+    pub fn show_text(&self) -> bool {
+        self.show_text.load(Relaxed)
+    }
+
+    /// The overlay shows text: from now on, feed it.
+    pub fn want_captions(&self) {
+        self.captions_wanted.store(true, Relaxed);
+    }
+    /// The words waiting to be shown, if anyone shows them.
+    pub fn captions(&self) -> Option<MutexGuard<'_, Feed>> {
+        self.captions_wanted.load(Relaxed).then(|| self.captions.lock().unwrap())
+    }
+    /// What the user has said so far in this turn (cascade only).
+    pub fn set_user_caption(&self, text: Option<String>) {
+        if let Some(mut c) = self.captions() {
+            c.set_user(text);
+        }
+    }
+
+    pub fn set_played(&self, samples: u64) {
+        self.played.store(samples, Relaxed);
+    }
+    pub fn played(&self) -> u64 {
+        self.played.load(Relaxed)
     }
 
     pub fn mark_sound(&self) {

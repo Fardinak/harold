@@ -51,4 +51,6 @@ package() {
   install -Dm644 assets/harold.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/harold.png"
   install -Dm644 app/config.schema.json "$pkgdir/usr/share/harold/config.schema.json"
   install -Dm644 README.md "$pkgdir/usr/share/doc/harold/README.md"
+  # the Inter font is built into the binary
+  install -Dm644 app/assets/Inter-LICENSE.txt "$pkgdir/usr/share/licenses/harold/Inter-LICENSE.txt"
 }

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/orb.png" alt="Harold's orb: a sphere of blue and pink dots on black" width="640">
+  <img src="assets/orb.png" alt="Harold's orb, a sphere of blue and pink dots, saying: Hey, I'm Harold!" width="420">
 </p>
 
 # Harold
@@ -68,6 +68,24 @@ Flags override the config for one run: `--paused`/`--active`, `--prebuffer`, `--
 - **Click** him while he's talking to interrupt (or `harold interrupt`). He stops and listens.
 
 Clicks anywhere but on the orb pass through to what's underneath.
+
+**Menu.** Right-click the orb:
+
+- **Listen for "Hey Harold"** turns the [wake word](#wake-word-hey-harold-prototype) on or off. It's greyed out until you
+  have recorded one.
+- **Show text** turns the line of text under the orb on or off.
+
+Both are saved to the config file (`wake.enabled`, `overlay.text`); the rest of the file stays as it
+is. The menu closes on a click outside it or Esc; the arrow keys and Enter work too.
+
+**Text.** What Harold says appears under the orb, word by word as he says it, one line at a time:
+when a line is full it moves up and fades. If you cut him off, the words he never said don't show.
+In the cascade pipeline your own words show too, dimmer, about a second behind you; LFM3 only
+transcribes you after his reply, so there they're left out. The last line goes 3 seconds after he stops.
+
+![Your words under the orb, dimmed, and then Harold's as he says them](assets/text.png)
+
+The `waves` overlay has neither.
 
 ## Config
 
@@ -145,7 +163,7 @@ them (`pw-play ~/.local/share/harold/wake/clips/wake_01.wav`), delete bad ones a
 `harold wake build` again. To start over, delete the clips folder. `harold wake test FILE.wav …`
 runs the detector on recordings instead of the mic.
 
-Then turn it on, in the config or with `--wake-word` (`--no-wake-word` for one run without it):
+Then turn it on, from the orb's menu, in the config or with `--wake-word` (`--no-wake-word` for one run without it):
 
 ```toml
 [wake]
@@ -172,7 +190,7 @@ How it behaves:
   "Hey Harold, what's the weather" in one breath may lose the start of the question.
 - In `--text` mode it's off (there's no mic).
 
-If it becomes a nuisance, switch it off in the running Harold without restarting him:
+If it becomes a nuisance, switch it off in the orb's menu (saved), or only until he restarts with:
 
 ```sh
 harold wake off       # until Harold restarts; `harold wake on` / `harold wake toggle`

@@ -414,6 +414,7 @@ impl Harold {
         };
         self.ui.set_mode(mode); // Speaking is derived from the speaker by the overlay
         self.ui.set_tasks(self.tasks.running().len() as u32);
+        self.ui.set_wake(self.wake.as_ref().map(|w| w.on));
         // while paused, the overlay only shows when Harold speaks (an urgent notification)
         self.ui.set_visible(self.active || self.responding || self.talking());
     }
@@ -671,6 +672,9 @@ impl Harold {
         self.audio_samples = 0;
         self.said.clear();
         self.sentences.reset();
+        if let Some(s) = self.captioned() {
+            s.caption_begin();
+        }
         self.rt.create_response(overrides);
     }
 
@@ -705,6 +709,9 @@ impl Harold {
                     self.text_open = true;
                 }
                 self.say(delta);
+                if let Some(s) = self.captioned() {
+                    s.caption_stream(delta);
+                }
                 if let (Some(sp), true) = (&self.cfg.speech, self.audible()) {
                     for sentence in self.sentences.push(delta) {
                         sp.say(sentence);
@@ -737,6 +744,9 @@ impl Harold {
         }
         if let Some(s) = &self.speaker {
             s.end();
+        }
+        if let Some(s) = self.captioned() {
+            s.caption_end();
         }
         if let (Some(sp), false) = (&self.cfg.speech, matches!(self.kind, Kind::Forced | Kind::Close)) {
             if self.audible() {
@@ -827,6 +837,13 @@ impl Harold {
     /// it's urgent.
     fn audible(&self) -> bool {
         !self.dropping && (self.active || self.urgent_while_paused)
+    }
+
+    /// The speaker, if the words of this response are shown as it plays: only LFM3's own voice
+    /// (Silencio-2 shows what it says itself), and only what is heard.
+    fn captioned(&self) -> Option<&Speaker> {
+        let shown = self.cfg.speech.is_none() && self.audible() && !matches!(self.kind, Kind::Forced | Kind::Close);
+        self.speaker.as_ref().filter(|_| shown)
     }
 
     fn on_spoken(&mut self, s: Spoken) {

@@ -58,7 +58,8 @@
     },
     "overlay": {
       "default": {
-        "style": "waves"
+        "style": "waves",
+        "text": true
       },
       "allOf": [
         {
@@ -292,6 +293,11 @@
               "$ref": "#/definitions/OverlayStyle"
             }
           ]
+        },
+        "text": {
+          "description": "Show what is being said in a line of text under the orb. The orb's menu (right click) switches it and saves it here.",
+          "default": true,
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -564,7 +570,7 @@
           "type": "string"
         },
         "enabled": {
-          "description": "Listen for the wake word while paused. The mic then stays open (its indicator stays on) while Harold is paused; only the wake word detector hears it.",
+          "description": "Listen for the wake word while paused. The mic then stays open (its indicator stays on) while Harold is paused; only the wake word detector hears it. The orb's menu (right click) switches it and saves it here.",
           "default": false,
           "type": "boolean"
         },

@@ -5,12 +5,15 @@
 mod agent;
 mod asr;
 mod brain;
+mod captions;
 mod cascade;
 mod audio;
 mod bench;
 mod config;
 mod ipc;
+mod menu;
 mod overlay;
+mod paint;
 mod realtime;
 mod server;
 mod session;
@@ -274,10 +277,11 @@ async fn dispatch(cli: Cli) -> Result<()> {
         return Ok(());
     }
     let mut cfg = Config::load(cli.config.as_deref())?;
+    let config_path = cli.config.clone().unwrap_or_else(Config::default_path);
     let req = |r: ipc::Request| (r, cfg.socket_path());
     let control = match cli.cmd {
-        None => return run(cfg, cli.run).await,
-        Some(Cmd::Run(args)) => return run(cfg, args).await,
+        None => return run(cfg, cli.run, config_path).await,
+        Some(Cmd::Run(args)) => return run(cfg, args, config_path).await,
         Some(Cmd::Bench(args)) => return bench::run(cfg, args).await,
         Some(Cmd::Wake { what: wake::WakeCmd::On }) => req(ipc::Request::Wake { on: Some(true) }),
         Some(Cmd::Wake { what: wake::WakeCmd::Off }) => req(ipc::Request::Wake { on: Some(false) }),
@@ -312,7 +316,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-async fn run(mut cfg: Config, a: RunArgs) -> Result<()> {
+async fn run(mut cfg: Config, a: RunArgs, config_path: PathBuf) -> Result<()> {
     if a.list_devices {
         return audio::list_devices();
     }
@@ -326,14 +330,33 @@ async fn run(mut cfg: Config, a: RunArgs) -> Result<()> {
     let (listener, _socket_guard) = ipc::bind(&cfg.socket_path()).await?;
     let (ctl_tx, ctl_rx) = mpsc::channel(16);
     ipc::serve(listener, ctl_tx.clone());
-    let on_click = move || {
-        let _ = ctl_tx.try_send(session::Control::Interrupt); // ignored unless he's talking
+    // clicks on the orb and its menu; what the menu changes is saved to the config file
+    let on_action = move |action| {
+        let save = |table: &str, key: &str, on: bool| {
+            if let Err(e) = config::save_value(&config_path, table, key, on) {
+                log::warn!("not saved: {e:#}");
+            }
+        };
+        match action {
+            menu::Action::Interrupt => {
+                let _ = ctl_tx.try_send(session::Control::Interrupt); // ignored unless he's talking
+            }
+            menu::Action::Wake(on) => {
+                let _ = ctl_tx.try_send(session::Control::Wake(Some(on)));
+                save("wake", "enabled", on);
+            }
+            menu::Action::ShowText(on) => save("overlay", "text", on), // the overlay applies it itself
+        }
     };
 
-    match cfg.overlay.style {
-        OverlayStyle::Waves => overlay::spawn(overlay::Style::Waves, ui.clone(), on_click),
-        OverlayStyle::Orb => overlay::spawn(overlay::Style::Orb, ui.clone(), on_click),
-        OverlayStyle::None => {}
+    ui.set_show_text(cfg.overlay.text);
+    let style = match cfg.overlay.style {
+        OverlayStyle::Waves => Some(overlay::Style::Waves),
+        OverlayStyle::Orb => Some(overlay::Style::Orb),
+        OverlayStyle::None => None,
+    };
+    if let Some(style) = style {
+        overlay::spawn(style, ui.clone(), cfg.wake.phrase.clone(), on_action);
     }
 
     if cfg.pipeline == Pipeline::Cascade {

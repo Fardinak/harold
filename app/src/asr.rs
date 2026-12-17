@@ -24,10 +24,11 @@ enum Job {
     Discard,
 }
 
-/// A finished turn's transcript.
+/// A turn's transcript: so far while the user talks (`partial`), then the final one.
 #[derive(Debug, Clone)]
 pub struct Heard {
     pub text: String,
+    pub partial: bool,
     pub turn_end: Instant, // when the VAD closed the turn
     pub done: Instant,     // when the transcript was ready
 }
@@ -103,6 +104,7 @@ fn worker(model: Model, streaming: bool, threads: i32, rx: std_mpsc::Receiver<Jo
         // one turn: returns the next job if it wasn't this turn's
         let mut buffered: Vec<f32> = Vec::new(); // non-streaming models
         let mut stream = if streaming { Some(session.stream(&run, &stream_opts)?) } else { None };
+        let mut so_far = String::new();
         let end = loop {
             let Ok(job) = rx.recv() else { return Ok(()) };
             match job {
@@ -110,7 +112,14 @@ fn worker(model: Model, streaming: bool, threads: i32, rx: std_mpsc::Receiver<Jo
                     let pcm = to_f32(&pcm);
                     match &mut stream {
                         Some(s) => {
-                            s.feed(&pcm)?;
+                            if s.feed(&pcm)?.result_changed {
+                                let text = s.text().display().trim().to_string();
+                                if text != so_far {
+                                    so_far = text.clone();
+                                    let now = Instant::now();
+                                    let _ = events.send(Heard { text, partial: true, turn_end: now, done: now });
+                                }
+                            }
                         }
                         None => buffered.extend(pcm),
                     }
@@ -139,7 +148,7 @@ fn worker(model: Model, streaming: bool, threads: i32, rx: std_mpsc::Receiver<Jo
                 Some(t) => t,
                 None => session.run(&buffered, &run)?.text,
             };
-            let _ = events.send(Heard { text: text.trim().to_string(), turn_end, done: Instant::now() });
+            let _ = events.send(Heard { text: text.trim().to_string(), partial: false, turn_end, done: Instant::now() });
         }
     }
 }
