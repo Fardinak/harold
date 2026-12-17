@@ -69,7 +69,7 @@ pub struct Cascade {
     hearing: bool,    // the turn is over and Parakeet is finishing the transcript
     warming: bool,    // the hidden warm-up exchange with Claude is under way
     responding: bool, // Claude is writing a reply
-    dropping: bool,   // ignore the rest of the current reply (Harold was paused)
+    dropping: bool,   // ignore the rest of the current reply (Harold was paused or interrupted)
     urgent_while_paused: bool,
     pending_announcements: VecDeque<Announcement>,
     pending_text: VecDeque<String>,
@@ -210,6 +210,7 @@ impl Cascade {
             }
             Control::Pause => self.pause(),
             Control::Resume => self.resume(),
+            Control::Interrupt => self.interrupt(),
             Control::Notify { text, source, urgent } => {
                 let msg = match source {
                     Some(src) => format!("[A message from {src}: {text}] Tell the user about it briefly and naturally."),
@@ -266,13 +267,27 @@ impl Cascade {
         self.vad.reset();
         self.user_speaking = false;
         self.hearing = false;
+        self.hush();
+        self.say("⏸  Harold is paused.\n");
+    }
+
+    fn interrupt(&mut self) {
+        if !self.talking() {
+            return;
+        }
+        self.hush();
+        self.say(if self.text_open { "\n✋ Interrupted.\n" } else { "✋ Interrupted.\n" });
+        self.text_open = false;
+    }
+
+    /// Cut off what Harold is saying. What he already asked to look into still happens.
+    fn hush(&mut self) {
         if self.responding {
             self.dropping = true; // Claude finishes the reply, but nobody hears it
         }
         self.sentences.reset();
         self.speech.cancel();
         self.speaker.flush();
-        self.say("⏸  Harold is paused.\n");
     }
 
     fn wake_on(&self) -> bool {

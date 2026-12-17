@@ -175,6 +175,8 @@ pub enum Control {
     Toggle,
     Pause,
     Resume,
+    /// Stop talking, if he is; he stays awake and listens. A click on the orb.
+    Interrupt,
     /// Have Harold tell the user something. Urgent ones are spoken even while paused.
     Notify { text: String, source: Option<String>, urgent: bool },
     Status(oneshot::Sender<Status>),
@@ -248,6 +250,7 @@ pub struct Harold {
     pending_announcements: VecDeque<Announcement>,
     pending_text: VecDeque<String>,
     transcript_due: bool, // transcribe the user's turn once Harold's reply is generated
+    dropping: bool,            // the user interrupted the current response: don't play the rest
     urgent_while_paused: bool, // the current response is an urgent announcement made while paused
 
     // the response being generated
@@ -289,6 +292,7 @@ impl Harold {
             pending_announcements: VecDeque::new(),
             pending_text: VecDeque::new(),
             transcript_due: false,
+            dropping: false,
             urgent_while_paused: false,
             kind: Kind::Reply,
             said: String::new(),
@@ -427,6 +431,7 @@ impl Harold {
             }
             Control::Pause => self.pause(),
             Control::Resume => self.resume(),
+            Control::Interrupt => self.interrupt(),
             Control::Notify { text, source, urgent } => {
                 let msg = match source {
                     Some(src) => format!("[A message from {src}: {text}] Tell the user about it briefly and naturally."),
@@ -494,7 +499,23 @@ impl Harold {
         if let Some(tr) = &mut self.transcriber {
             tr.discard();
         }
+        self.hush();
+        self.say("⏸  Harold is paused.\n");
+    }
+
+    fn interrupt(&mut self) {
+        if !self.talking() {
+            return;
+        }
+        self.hush();
+        self.close_text();
+        self.say("✋ Interrupted.\n");
+    }
+
+    /// Cut off what Harold is saying. Silent turns (a tool result, a forced call) run to their end.
+    fn hush(&mut self) {
         if self.responding && !matches!(self.kind, Kind::Close | Kind::Forced) {
+            self.dropping = true; // it may still send a little audio
             self.rt.send("response.cancel", Value::Null);
         }
         self.sentences.reset();
@@ -504,7 +525,6 @@ impl Harold {
         if let Some(s) = &self.speaker {
             s.flush();
         }
-        self.say("⏸  Harold is paused.\n");
     }
 
     fn wake_on(&self) -> bool {
@@ -643,6 +663,7 @@ impl Harold {
 
     fn request_response(&mut self, kind: Kind, overrides: Option<Value>) {
         self.responding = true;
+        self.dropping = false;
         self.urgent_while_paused = false;
         self.kind = kind;
         self.t_request = Instant::now();
@@ -669,8 +690,7 @@ impl Harold {
                 let pcm = decode_audio(ev);
                 self.t_first_audio.get_or_insert_with(Instant::now);
                 self.audio_samples += pcm.len();
-                // a cancelled response may still send a little audio: don't play it while paused
-                if let (Some(s), true) = (&self.speaker, self.active || self.urgent_while_paused) {
+                if let (Some(s), true) = (&self.speaker, self.audible()) {
                     s.write(&pcm);
                 }
             }
@@ -803,9 +823,10 @@ impl Harold {
         self.try_announce();
     }
 
-    /// Whether the current response may be heard: not while paused, unless it's urgent.
+    /// Whether the current response may be heard: not once interrupted, nor while paused unless
+    /// it's urgent.
     fn audible(&self) -> bool {
-        self.active || self.urgent_while_paused
+        !self.dropping && (self.active || self.urgent_while_paused)
     }
 
     fn on_spoken(&mut self, s: Spoken) {

@@ -77,7 +77,7 @@ const SHOW_FROM: f32 = 0.12;
 /// Points in the trail, and the furthest it reaches behind the orb, in orb units.
 const TRAIL: usize = 8;
 const TRAIL_MAX: f32 = 2.2;
-/// The pointer has to move this far, in px, to drag the orb. Less is a click, which does nothing yet.
+/// The pointer has to move this far, in px, to drag the orb. Less is a click.
 const DRAG_MIN: f64 = 5.0;
 
 /// How far a point is from the right, top, left and bottom edge of the screen, in orb units.
@@ -139,9 +139,10 @@ impl Style {
 }
 
 /// Start the overlay thread. Failures are logged, never fatal.
-pub fn spawn(style: Style, ui: Arc<UiState>) {
+/// `on_click` is called (on that thread) when the orb is clicked.
+pub fn spawn(style: Style, ui: Arc<UiState>, on_click: impl Fn() + Send + 'static) {
     let res = std::thread::Builder::new().name("overlay".into()).spawn(move || {
-        if let Err(e) = run(style, ui) {
+        if let Err(e) = run(style, ui, Box::new(on_click)) {
             log::warn!("no overlay: {e:#}");
         }
     });
@@ -295,6 +296,7 @@ struct App {
     style: Style,
     scale: i32,
     ui: Arc<UiState>,
+    on_click: Box<dyn Fn()>,
     anim: Anim,
     error: Option<anyhow::Error>,
     exit: bool,
@@ -315,7 +317,7 @@ struct OrbGlobals {
     subcompositor: SubcompositorState,
 }
 
-fn run(style: Style, ui: Arc<UiState>) -> Result<()> {
+fn run(style: Style, ui: Arc<UiState>, on_click: Box<dyn Fn()>) -> Result<()> {
     let conn = Connection::connect_to_env().context("no Wayland compositor")?;
     let (globals, mut queue) = registry_queue_init(&conn)?;
     let qh = queue.handle();
@@ -374,6 +376,7 @@ fn run(style: Style, ui: Arc<UiState>) -> Result<()> {
         style,
         scale: 1,
         ui,
+        on_click,
         anim: Anim { start: now, last: now, weights: [1.0, 0.0, 0.0, 0.0], mic: 0.0, voice: 0.0, tasks: 0.0, phase: 0.0, fade: 0.0, show: 0.0, echo: [0.0; 4], energy: 0.0, spin: 0.0, pos: [0.0; 2], trail: [[0.0; 2]; TRAIL] },
         error: None,
         exit: false,
@@ -990,6 +993,9 @@ impl PointerHandler for App {
                 }
                 PointerEventKind::Motion { .. } => self.drag(e.position),
                 PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                    if self.grab.as_ref().is_some_and(|g| !g.moved) {
+                        (self.on_click)();
+                    }
                     self.let_go();
                     self.set_cursor(Shape::Grab);
                 }
