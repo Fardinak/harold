@@ -291,7 +291,7 @@ struct App {
     cursors: Option<CursorShapeManager>,
     entered: u32, // serial of the pointer's last arrival, needed to change its shape
     grab: Option<Grab>,
-    target: Option<[i32; 2]>, // centre of the circle that takes clicks now
+    target: Target,
     positions: HashMap<String, [f32; 2]>,
     style: Style,
     scale: i32,
@@ -300,6 +300,17 @@ struct App {
     anim: Anim,
     error: Option<anyhow::Error>,
     exit: bool,
+}
+
+/// What takes clicks now.
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Nothing,
+    /// A circle over the orb, centred here.
+    Orb([i32; 2]),
+    /// The whole sheet, while the button is down: Hyprland ends the press as soon as the pointer
+    /// is outside, and a quick drag outruns the orb.
+    Everything,
 }
 
 /// The gaps of a screen we've been on, while the usable area was this large.
@@ -371,7 +382,7 @@ fn run(style: Style, ui: Arc<UiState>, on_click: Box<dyn Fn()>) -> Result<()> {
         cursors: CursorShapeManager::bind(&globals, &qh).ok(),
         entered: 0,
         grab: None,
-        target: None,
+        target: Target::Nothing,
         positions: if style == Style::Orb { load_positions() } else { HashMap::new() },
         style,
         scale: 1,
@@ -430,7 +441,7 @@ impl App {
         }
         layer.commit();
         self.layer = Some(layer);
-        self.target = None;
+        self.target = Target::Nothing;
         self.anim.show = SHOW_FROM;
         Ok(())
     }
@@ -532,20 +543,25 @@ impl App {
 
     /// Let the orb take clicks, as soon as there is something to click on.
     fn set_target(&mut self) {
-        let shown = self.ui.visible() && self.anim.show > 0.6;
-        let target = shown.then(|| self.anim.pos.map(|x| x.round() as i32));
+        let target = if self.grab.is_some() {
+            Target::Everything
+        } else if self.ui.visible() && self.anim.show > 0.6 {
+            Target::Orb(self.anim.pos.map(|x| x.round() as i32))
+        } else {
+            Target::Nothing
+        };
         if target == self.target {
             return;
         }
         let (Some(layer), Ok(region)) = (&self.layer, Region::new(&self.compositor)) else { return };
-        if let Some([x, y]) = target {
+        if let Target::Orb([x, y]) = target {
             const R: i32 = 86;
             for dy in (-R..R).step_by(4) {
                 let half = ((R * R - (dy + 2) * (dy + 2)) as f32).sqrt() as i32;
                 region.add(x - half, y + dy, 2 * half, 4);
             }
         }
-        layer.set_input_region(Some(region.wl_region()));
+        layer.set_input_region((target != Target::Everything).then(|| region.wl_region()));
         self.target = target;
     }
 
@@ -989,6 +1005,10 @@ impl PointerHandler for App {
                 }
                 PointerEventKind::Press { button: BTN_LEFT, .. } if self.ui.visible() => {
                     self.grab = Some(Grab { start: e.position, offset: [0.0; 2], moved: false });
+                    self.set_target();
+                    if let Some(layer) = &self.layer {
+                        layer.commit(); // now, not with the next frame
+                    }
                     self.set_cursor(Shape::Grabbing);
                 }
                 PointerEventKind::Motion { .. } => self.drag(e.position),
