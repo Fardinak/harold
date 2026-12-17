@@ -306,7 +306,7 @@
           ]
         },
         {
-          "description": "A glowing orb, bottom right.",
+          "description": "A glowing orb. It starts bottom right; drag it where you like.",
           "type": "string",
           "enum": [
             "orb"

@@ -60,6 +60,8 @@ enum Cmd {
     Pause,
     /// Start listening again
     Resume,
+    /// Cut off what Harold is saying; he keeps listening
+    Interrupt,
     /// Show what a running Harold is doing
     Status,
     /// Have Harold tell you something
@@ -289,6 +291,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::Toggle) => req(ipc::Request::Toggle),
         Some(Cmd::Pause) => req(ipc::Request::Pause),
         Some(Cmd::Resume) => req(ipc::Request::Resume),
+        Some(Cmd::Interrupt) => req(ipc::Request::Interrupt),
         Some(Cmd::Status) => req(ipc::Request::Status),
         Some(Cmd::Notify { text, source, urgent }) => req(ipc::Request::Notify { text, source, urgent }),
     };
@@ -322,11 +325,14 @@ async fn run(mut cfg: Config, a: RunArgs) -> Result<()> {
     // the socket first: it also makes sure only one Harold runs
     let (listener, _socket_guard) = ipc::bind(&cfg.socket_path()).await?;
     let (ctl_tx, ctl_rx) = mpsc::channel(16);
-    ipc::serve(listener, ctl_tx);
+    ipc::serve(listener, ctl_tx.clone());
+    let on_click = move || {
+        let _ = ctl_tx.try_send(session::Control::Interrupt); // ignored unless he's talking
+    };
 
     match cfg.overlay.style {
-        OverlayStyle::Waves => overlay::spawn(overlay::Style::Waves, ui.clone()),
-        OverlayStyle::Orb => overlay::spawn(overlay::Style::Orb, ui.clone()),
+        OverlayStyle::Waves => overlay::spawn(overlay::Style::Waves, ui.clone(), on_click),
+        OverlayStyle::Orb => overlay::spawn(overlay::Style::Orb, ui.clone(), on_click),
         OverlayStyle::None => {}
     }
 

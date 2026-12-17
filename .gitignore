@@ -4,3 +4,15 @@ logs/
 target/
 __pycache__/
 .claude/worktrees/
+
+# models, recordings and personal config stay local
+*.gguf
+*.onnx
+*.safetensors
+*.rpw
+config.toml
+
+# makepkg, in packaging/
+packaging/*/
+packaging/*.pkg.tar.*
+packaging/*.log

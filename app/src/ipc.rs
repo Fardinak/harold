@@ -5,14 +5,14 @@
 //! one per line out:
 //!
 //! ```text
-//! {"cmd":"toggle"}  {"cmd":"pause"}  {"cmd":"resume"}  {"cmd":"status"}
+//! {"cmd":"toggle"}  {"cmd":"pause"}  {"cmd":"resume"}  {"cmd":"interrupt"}  {"cmd":"status"}
 //! {"cmd":"notify","text":"Your build finished","source":"CI","urgent":false}
 //! {"cmd":"wake","on":false}   (the wake word, until Harold restarts; without "on": toggle)
 //! → {"ok":true,"status":{"active":true,"listening":false,...}}
 //! → {"ok":false,"error":"..."}
 //! ```
 //!
-//! `harold toggle|pause|resume|status|notify` and `harold wake on|off|toggle` are clients for it.
+//! `harold toggle|pause|resume|interrupt|status|notify` and `harold wake on|off|toggle` are clients for it.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,8 @@ pub enum Request {
     Toggle,
     Pause,
     Resume,
+    /// Stop talking, if he is.
+    Interrupt,
     Status,
     Notify {
         text: String,
@@ -120,6 +122,7 @@ async fn apply(req: Request, control: &mpsc::Sender<Control>) -> Result<Value> {
         Request::Toggle => Some(Control::Toggle),
         Request::Pause => Some(Control::Pause),
         Request::Resume => Some(Control::Resume),
+        Request::Interrupt => Some(Control::Interrupt),
         Request::Status => None,
         Request::Wake { on } => Some(Control::Wake(on)),
         Request::Notify { text, source, urgent } => {

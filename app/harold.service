@@ -2,7 +2,7 @@
 # Install: see README.md (Service). Logs: journalctl --user -u harold -f
 [Unit]
 Description=Harold voice assistant
-Documentation=file:///home/fardin/Projects/harold/README.md
+Documentation=https://github.com/Fardinak/harold
 PartOf=graphical-session.target
 After=graphical-session.target pipewire.service wireplumber.service
 Requisite=graphical-session.target

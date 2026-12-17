@@ -1,0 +1,54 @@
+# Harold, built from the latest commit. In this folder: makepkg -si
+# Models aren't included: see "Setup" in the README.
+
+pkgname=harold-git
+pkgver=r0
+pkgrel=1
+pkgdesc='Local voice assistant with a floating, draggable orb (Wayland layer-shell)'
+arch=('x86_64')
+url='https://github.com/Fardinak/harold'
+license=('unknown') # the repository has no license yet; vendored rustpotter is Apache-2.0
+depends=('alsa-lib' 'gcc-libs' 'glibc' 'hicolor-icon-theme' 'vulkan-icd-loader' 'wayland')
+makedepends=('cargo' 'cmake' 'git' 'libxkbcommon')
+optdepends=('llama-cpp: the default LFM3 pipeline'
+            'ggml-vulkan: run LFM3 on the GPU'
+            'claude-code: looking things up, and the cascade pipeline (AUR, or any `claude` in PATH)')
+provides=('harold')
+conflicts=('harold')
+options=('!lto') # breaks linking the C and C++ code that crates build
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$pkgname"
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd "$pkgname/app"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname/app"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgname/app"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm755 app/target/release/harold "$pkgdir/usr/bin/harold"
+  install -Dm644 app/harold.service "$pkgdir/usr/lib/systemd/user/harold.service"
+  sed -i 's|%h/.local/bin/harold|/usr/bin/harold|' "$pkgdir/usr/lib/systemd/user/harold.service"
+  install -Dm644 packaging/harold.desktop "$pkgdir/usr/share/applications/harold.desktop"
+  install -Dm644 assets/harold.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/harold.png"
+  install -Dm644 app/config.schema.json "$pkgdir/usr/share/harold/config.schema.json"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/harold/README.md"
+}
