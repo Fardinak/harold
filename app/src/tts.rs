@@ -153,6 +153,7 @@ impl Rng {
 struct Chunk {
     tokens: Vec<i64>,
     frames_after_eos: usize,
+    text: String, // as shown under the orb: no tags
 }
 
 /// The loaded model and one voice.
@@ -205,12 +206,13 @@ impl Engine {
             let part = clean_sounds(part);
             if !part.trim().is_empty() {
                 for sentences in self.pack_sentences(part.trim())? {
+                    let text = crate::captions::display_words(&sentences).join(" ");
                     let full = match emotion {
                         Some(e) => format!("<{e}> {sentences}"),
                         None => sentences,
                     };
                     let (prepared, guess) = prepare_text_prompt(&full);
-                    out.push(Chunk { tokens: self.encode(&prepared)?, frames_after_eos: guess + 2 });
+                    out.push(Chunk { tokens: self.encode(&prepared)?, frames_after_eos: guess + 2, text });
                 }
             }
             match next {
@@ -732,6 +734,7 @@ fn worker(engine: Arc<Engine>, speaker: Speaker, rx: std_mpsc::Receiver<Job>, ev
                     let t = Instant::now();
                     let result = engine.chunks(&text).and_then(|chunks| {
                         for c in &chunks {
+                            let caption = speaker.caption_sentence(&c.text);
                             let mut write = |pcm: &[f32]| {
                                 if !live() {
                                     return;
@@ -745,6 +748,9 @@ fn worker(engine: Arc<Engine>, speaker: Speaker, rx: std_mpsc::Receiver<Job>, ev
                                 // cancelled: a block written just before may have slipped past the session's flush
                                 speaker.flush();
                                 break;
+                            }
+                            if let Some(caption) = caption {
+                                speaker.caption_ended(caption);
                             }
                         }
                         Ok(())

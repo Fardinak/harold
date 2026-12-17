@@ -194,6 +194,7 @@ impl Cascade {
         };
         self.ui.set_mode(mode);
         self.ui.set_tasks(self.tasks.running().len() as u32);
+        self.ui.set_wake(self.wake.as_ref().map(|w| w.on));
         self.ui.set_visible(self.active || self.responding || self.talking());
     }
 
@@ -263,6 +264,7 @@ impl Cascade {
         }
         if self.user_speaking || self.vad.speaking || self.hearing {
             self.asr.discard();
+            self.ui.set_user_caption(None);
         }
         self.vad.reset();
         self.user_speaking = false;
@@ -358,6 +360,7 @@ impl Cascade {
                 self.vad.reset();
                 self.user_speaking = false;
                 self.asr.discard();
+                self.ui.set_user_caption(None);
             }
             return;
         }
@@ -382,10 +385,17 @@ impl Cascade {
     }
 
     async fn on_heard(&mut self, h: Heard) {
+        if h.partial {
+            if self.user_speaking || self.hearing {
+                self.ui.set_user_caption(Some(h.text));
+            }
+            return;
+        }
         if !self.hearing {
             return; // discarded meanwhile
         }
         self.hearing = false;
+        self.ui.set_user_caption(Some(h.text.clone()));
         log::info!("asr: {:?} ready {:.2}s after the turn ended", h.text, (h.done - h.turn_end).as_secs_f32());
         if h.text.is_empty() {
             return; // a noise: nothing to answer

@@ -11,6 +11,8 @@ base64 = "0.22"
 bytemuck = { version = "1", features = ["derive"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive", "env"] }
+# text under the orb and its menu; no fontconfig: Inter is bundled, other fonts are found by path
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 cpal = "0.15"
 env_logger = "0.11"
 fancy-regex = "0.14"
@@ -29,6 +31,7 @@ tokio-tungstenite = "0.24"
 transcribe-cpp = { version = "0.6", default-features = false }
 tokenizers ={ version = "0.22", default-features = false, features = ["fancy-regex"] }
 toml = "0.8"
+toml_edit = "0.22" # saves settings changed in the menu, keeping the file's comments
 tract-onnx = "0.23"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wgpu = "25"

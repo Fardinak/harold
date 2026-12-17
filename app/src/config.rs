@@ -278,11 +278,14 @@ pub enum OverlayStyle {
 #[serde(deny_unknown_fields, default)]
 pub struct OverlayConfig {
     pub style: OverlayStyle,
+    /// Show what is being said in a line of text under the orb. The orb's menu (right click)
+    /// switches it and saves it here.
+    pub text: bool,
 }
 
 impl Default for OverlayConfig {
     fn default() -> Self {
-        Self { style: OverlayStyle::Waves }
+        Self { style: OverlayStyle::Waves, text: true }
     }
 }
 
@@ -299,7 +302,8 @@ pub struct SocketConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct WakeConfig {
     /// Listen for the wake word while paused. The mic then stays open (its indicator stays on)
-    /// while Harold is paused; only the wake word detector hears it.
+    /// while Harold is paused; only the wake word detector hears it. The orb's menu (right click)
+    /// switches it and saves it here.
     pub enabled: bool,
     /// The phrase, for prompts and the reference's name.
     pub phrase: String,
@@ -370,6 +374,43 @@ impl Config {
     }
 }
 
+/// Set `[table] key = value` in the config file at `path`, keeping everything else in it as it
+/// was, comments included. A missing file is created. A symlink is followed, so the file it
+/// points to is what changes.
+pub fn save_value(path: &Path, table: &str, key: &str, value: impl Into<toml_edit::Value>) -> Result<()> {
+    let path = match std::fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("reading {}", path.display()))?;
+    let section = doc.entry(table).or_insert_with(toml_edit::table);
+    let section = section.as_table_like_mut().with_context(|| format!("{table} in {} isn't a table", path.display()))?;
+    match section.get_mut(key).and_then(|item| item.as_value_mut()) {
+        // in place, so a comment after it stays
+        Some(v) => {
+            let decor = v.decor().clone();
+            *v = value.into();
+            *v.decor_mut() = decor;
+        }
+        None => {
+            section.insert(key, toml_edit::value(value));
+        }
+    }
+    // a new file beside it, then renamed over it: never half written
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("toml.new");
+    std::fs::write(&tmp, doc.to_string()).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
+}
+
 pub fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
@@ -380,5 +421,35 @@ pub fn expand(p: &str) -> PathBuf {
         Some(rest) => home().join(rest),
         None if p == "~" => home(),
         None => PathBuf::from(p),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_keeps_the_rest_of_the_file() {
+        let dir = std::env::temp_dir().join(format!("harold-config-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.toml");
+        let link = dir.join("config.toml");
+        let _ = std::fs::remove_file(&link);
+        std::fs::write(&real, "# mine\npipeline = \"lfm3\"\n\n[wake]\nenabled = true # on for now\nthreshold = 0.5\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        save_value(&link, "wake", "enabled", false).unwrap();
+        save_value(&link, "overlay", "text", false).unwrap();
+        let text = std::fs::read_to_string(&real).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(text.starts_with("# mine\npipeline = \"lfm3\"\n"), "{text}");
+        assert!(text.contains("enabled = false # on for now\nthreshold = 0.5\n"), "{text}");
+        let cfg: Config = toml::from_str(&text).unwrap();
+        assert!(!cfg.wake.enabled && !cfg.overlay.text);
+
+        let fresh = dir.join("new/config.toml");
+        save_value(&fresh, "overlay", "text", true).unwrap();
+        assert!(toml::from_str::<Config>(&std::fs::read_to_string(&fresh).unwrap()).unwrap().overlay.text);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

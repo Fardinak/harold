@@ -9,6 +9,7 @@ use anyhow::{anyhow, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use tokio::sync::mpsc;
 
+use crate::captions::Passage;
 pub use crate::config::VadConfig;
 use crate::config::{expand, VadEngine};
 use crate::silero::{Silero, SileroModel};
@@ -163,9 +164,14 @@ struct SpeakerState {
     buf: VecDeque<i16>,
     holding: bool,
     last_sound: Option<Instant>,
+    // samples ever written and played: a position in the output, for the captions. A flush
+    // takes `written` back to `played`.
+    written: u64,
+    played: u64,
 }
 
-/// Plays PCM16 mono pushed with `write`; `flush` drops whatever hasn't played yet.
+/// Plays PCM16 mono pushed with `write`; `flush` drops whatever hasn't played yet, and the
+/// captions waiting for it.
 /// Cheap to clone. A real speaker's cpal stream is returned separately and must be kept alive.
 #[derive(Clone)]
 pub struct Speaker {
@@ -173,14 +179,15 @@ pub struct Speaker {
     pub rate: u32,
     prebuffer: f32, // seconds to queue before playing, hides a model slower than real time
     recording: Option<Arc<Mutex<Vec<i16>>>>,
+    ui: Arc<UiState>,
 }
 
 fn new_state() -> Arc<Mutex<SpeakerState>> {
-    Arc::new(Mutex::new(SpeakerState { buf: VecDeque::new(), holding: false, last_sound: None }))
+    Arc::new(Mutex::new(SpeakerState { buf: VecDeque::new(), holding: false, last_sound: None, written: 0, played: 0 }))
 }
 
 /// Fill `out` from the queue; returns how many samples were real audio (the rest is silence).
-fn pull(st: &Mutex<SpeakerState>, out: &mut [i16]) -> usize {
+fn pull(st: &Mutex<SpeakerState>, out: &mut [i16], ui: &UiState) -> usize {
     let mut s = st.lock().unwrap();
     let mut played = 0;
     for o in out.iter_mut() {
@@ -194,6 +201,8 @@ fn pull(st: &Mutex<SpeakerState>, out: &mut [i16]) -> usize {
     }
     if played > 0 {
         s.last_sound = Some(Instant::now());
+        s.played += played as u64;
+        ui.set_played(s.played);
     }
     played
 }
@@ -217,13 +226,14 @@ impl Speaker {
         };
         let st = new_state();
         let st_cb = st.clone();
+        let ui_speaker = ui.clone();
         let mut tmp: Vec<i16> = Vec::new();
         let stream = dev
             .build_output_stream(
                 &config,
                 move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
                     tmp.resize(out.len(), 0);
-                    let played = pull(&st_cb, &mut tmp);
+                    let played = pull(&st_cb, &mut tmp, &ui);
                     for (o, s) in out.iter_mut().zip(&tmp) {
                         *o = *s as f32 / 32768.0;
                     }
@@ -234,7 +244,7 @@ impl Speaker {
             )
             .with_context(|| format!("opening the speaker ({rate} Hz mono)"))?;
         stream.play()?;
-        Ok((stream, Self { st, rate, prebuffer, recording: None }))
+        Ok((stream, Self { st, rate, prebuffer, recording: None, ui: ui_speaker }))
     }
 
     /// A speaker that plays into memory in real time (for the benchmark). `take_recording`
@@ -244,6 +254,7 @@ impl Speaker {
         let recording = Arc::new(Mutex::new(Vec::new()));
         let weak: Weak<Mutex<SpeakerState>> = Arc::downgrade(&st);
         let rec = recording.clone();
+        let ui_speaker = ui.clone();
         std::thread::Builder::new()
             .name("virtual-speaker".into())
             .spawn(move || {
@@ -252,7 +263,7 @@ impl Speaker {
                 let start = Instant::now();
                 let mut n = 0u32;
                 while let Some(st) = weak.upgrade() {
-                    let played = pull(&st, &mut buf);
+                    let played = pull(&st, &mut buf, &ui);
                     drop(st);
                     report_level(&ui, &buf[..played]);
                     rec.lock().unwrap().extend_from_slice(&buf[..played]);
@@ -262,7 +273,7 @@ impl Speaker {
                 }
             })
             .expect("spawning the virtual speaker");
-        Self { st, rate, prebuffer, recording: Some(recording) }
+        Self { st, rate, prebuffer, recording: Some(recording), ui: ui_speaker }
     }
 
     pub fn take_recording(&self) -> Vec<i16> {
@@ -285,6 +296,7 @@ impl Speaker {
     pub fn write(&self, pcm: &[i16]) {
         let mut s = self.st.lock().unwrap();
         s.buf.extend(pcm);
+        s.written += pcm.len() as u64;
         if s.holding && s.buf.len() as f32 / self.rate as f32 >= self.prebuffer {
             s.holding = false;
         }
@@ -294,6 +306,48 @@ impl Speaker {
         let mut s = self.st.lock().unwrap();
         s.buf.clear();
         s.holding = false;
+        s.written = s.played;
+        drop(s);
+        if let Some(mut c) = self.ui.captions() {
+            c.flush();
+        }
+    }
+
+    /// Where the next sample written will be in the output (see `UiState::played`).
+    pub fn position(&self) -> u64 {
+        self.st.lock().unwrap().written
+    }
+
+    /// A streamed reply, whose words show as it plays: its start, its text, its end.
+    pub fn caption_begin(&self) {
+        let at = self.position();
+        if let Some(mut c) = self.ui.captions() {
+            c.begin_stream(at);
+        }
+    }
+    pub fn caption_stream(&self, delta: &str) {
+        let at = self.position();
+        if let Some(mut c) = self.ui.captions() {
+            c.stream(at, delta);
+        }
+    }
+    pub fn caption_end(&self) {
+        let at = self.position();
+        if let Some(mut c) = self.ui.captions() {
+            c.end_stream(at);
+        }
+    }
+
+    /// A sentence about to be written. Pass what this returns to `caption_ended` once it is.
+    pub fn caption_sentence(&self, text: &str) -> Option<Passage> {
+        let start = self.position();
+        Some(self.ui.captions()?.sentence(start, text))
+    }
+    pub fn caption_ended(&self, p: Passage) {
+        let end = self.position();
+        if let Some(mut c) = self.ui.captions() {
+            c.ended(p, end);
+        }
     }
 
     /// True while audio is queued or played within the last `tail` (room echo).

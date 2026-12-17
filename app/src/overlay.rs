@@ -6,6 +6,10 @@
 //! The orb is drawn on a subsurface just large enough for what it is doing (see `App::frame_for`),
 //! which moves and resizes in step with what is drawn on it.
 //!
+//! What is being said shows in a line of text under the orb, on a subsurface of its own, drawn on
+//! the CPU (paint.rs) only when it changes (captions.rs decides what it says). A right click on
+//! the orb opens its menu (menu.rs), an xdg popup that closes on a click elsewhere or Esc.
+//!
 //! Runs on its own thread; if there's no Wayland compositor with layer-shell, Harold runs without it.
 //! While hidden (`UiState::visible` false) the surface is destroyed and the thread sleeps; showing
 //! and hiding animate in and out.
@@ -20,17 +24,24 @@ use anyhow::{anyhow, Context, Result};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
-    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat,
-    delegate_shm, delegate_subcompositor, delegate_xdg_popup, delegate_xdg_shell, delegate_xdg_window,
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
+    delegate_seat, delegate_shm, delegate_subcompositor, delegate_xdg_popup, delegate_xdg_shell, delegate_xdg_window,
     output::{OutputHandler, OutputState},
     reexports::client::{
         globals::registry_queue_init,
-        protocol::{wl_output, wl_pointer::WlPointer, wl_seat::WlSeat, wl_shm, wl_subsurface::WlSubsurface, wl_surface},
+        protocol::{
+            wl_keyboard::WlKeyboard, wl_output, wl_pointer::WlPointer, wl_seat::WlSeat, wl_shm,
+            wl_subsurface::WlSubsurface, wl_surface,
+        },
         Connection, Dispatch, Proxy, QueueHandle,
     },
     reexports::protocols::{
         wp::{
             cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
+            fractional_scale::v1::client::{
+                wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
+                wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+            },
             viewporter::client::{wp_viewport::{self, WpViewport}, wp_viewporter::{self, WpViewporter}},
         },
         xdg::shell::client::xdg_positioner::{self, ConstraintAdjustment, Gravity},
@@ -38,7 +49,8 @@ use smithay_client_toolkit::{
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
-        pointer::{cursor_shape::CursorShapeManager, PointerEvent, PointerEventKind, PointerHandler, BTN_LEFT},
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
+        pointer::{cursor_shape::CursorShapeManager, PointerEvent, PointerEventKind, PointerHandler, BTN_LEFT, BTN_RIGHT},
         Capability, SeatHandler, SeatState,
     },
     shell::{
@@ -56,6 +68,9 @@ use smithay_client_toolkit::{
     subcompositor::SubcompositorState,
 };
 
+use crate::captions::{progress, Lines, Who};
+use crate::menu::{Action, Key, Menu};
+use crate::paint::{rgba, Canvas as Image, Painter};
 use crate::ui::{Mode, UiState};
 
 const MARGIN: i32 = 24;
@@ -70,8 +85,25 @@ const FAR: i32 = 20_000;
 /// Logical px in one unit of the orb's own space (see orb.wgsl).
 const ORB_UNIT: f32 = 130.0;
 
-/// How far the orb's centre stays from the edges of the usable screen, in px: just over its radius.
+/// How far the orb's centre stays from the edges of the usable screen, in px: just over its radius,
+/// and at the bottom, enough for the line of text under it.
 const ORB_REACH: f32 = 110.0;
+const ORB_REACH_BELOW: f32 = 140.0;
+
+/// The text's surface, in logical px (whole pixels at 1.2, 1.25, 1.33, 1.5, 1.6…), the size of
+/// the text and the widest line, in its pill.
+const TEXT_W: i32 = 420;
+const TEXT_H: i32 = 60;
+const TEXT_SIZE: f32 = 15.0;
+const TEXT_MAX: f32 = 360.0;
+/// The pill behind the text: its top on the surface, its height, and the space at its ends.
+const PILL_TOP: f32 = 15.0;
+const PILL_H: f32 = 30.0;
+const PILL_PAD: f32 = 14.0;
+/// From the orb's centre down to the pill.
+const PILL_BELOW: f32 = 102.0;
+/// The least space between the pill and the sides of its surface.
+const TEXT_EDGE: f32 = 12.0;
 /// `anim.show` when the orb sets off: until then every particle is still beyond the screen's edge.
 const SHOW_FROM: f32 = 0.12;
 /// Points in the trail, and the furthest it reaches behind the orb, in orb units.
@@ -139,10 +171,11 @@ impl Style {
 }
 
 /// Start the overlay thread. Failures are logged, never fatal.
-/// `on_click` is called (on that thread) when the orb is clicked.
-pub fn spawn(style: Style, ui: Arc<UiState>, on_click: impl Fn() + Send + 'static) {
+/// `on_action` is called (on that thread) when the orb is clicked or its menu used; `phrase` is
+/// the wake word, for the menu.
+pub fn spawn(style: Style, ui: Arc<UiState>, phrase: String, on_action: impl Fn(Action) + Send + 'static) {
     let res = std::thread::Builder::new().name("overlay".into()).spawn(move || {
-        if let Err(e) = run(style, ui, Box::new(on_click)) {
+        if let Err(e) = run(style, ui, phrase, Box::new(on_action)) {
             log::warn!("no overlay: {e:#}");
         }
     });
@@ -226,6 +259,38 @@ impl Drop for Canvas {
     }
 }
 
+/// The line of text's surface, over the orb's. What was last drawn on it stays until it changes.
+struct TextLayer {
+    surface: wl_surface::WlSurface,
+    sub: WlSubsurface,
+    viewport: WpViewport,
+    buffer: Option<Buffer>,
+    at: (i32, i32), // logical px on the sheet
+    home: [f32; 2], // where the orb was when it was drawn
+}
+
+impl Drop for TextLayer {
+    fn drop(&mut self) {
+        self.viewport.destroy();
+        self.sub.destroy();
+        self.surface.destroy();
+    }
+}
+
+/// The open menu. `popup` must be the last to go: the viewport is for its surface.
+struct OpenMenu {
+    viewport: WpViewport,
+    menu: Menu,
+    buffer: Option<Buffer>,
+    popup: Popup,
+}
+
+impl Drop for OpenMenu {
+    fn drop(&mut self) {
+        self.viewport.destroy();
+    }
+}
+
 /// The left button is down on the orb.
 struct Grab {
     start: (f64, f64),
@@ -252,10 +317,25 @@ fn save_positions(positions: &HashMap<String, [f32; 2]>) -> Result<()> {
     std::fs::write(&path, serde_json::to_string(positions)?).with_context(|| format!("writing {}", path.display()))
 }
 
-/// Keep the whole orb on a sheet of this size, off the panels around it.
+/// Keep the whole orb, and the line of text under it, on a sheet of this size, off the panels
+/// around it.
 fn keep_on(pos: [f32; 2], sheet: (i32, i32)) -> [f32; 2] {
-    let fit = |x: f32, size: i32| x.min(size as f32 - ORB_REACH).max(ORB_REACH);
-    [fit(pos[0], sheet.0), fit(pos[1], sheet.1)]
+    let fit = |x: f32, size: i32, after: f32| x.min(size as f32 - after).max(ORB_REACH);
+    [fit(pos[0], sheet.0, ORB_REACH), fit(pos[1], sheet.1, ORB_REACH_BELOW)]
+}
+
+/// The smallest step in logical px that lands on whole pixels at `scale`, if it's small enough to
+/// snap positions to.
+fn grid(scale: f64) -> i32 {
+    let n = (scale * 120.0).round() as i32;
+    let gcd = |mut a: i32, mut b: i32| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let step = 120 / gcd(n.max(1), 120);
+    if step <= 10 { step } else { 1 }
 }
 
 /// What we know about the screen's edges, where the orb flies in from and leaves by.
@@ -276,8 +356,9 @@ struct App {
     compositor: CompositorState,
     layer_shell: LayerShell,
     layer: Option<LayerSurface>, // None while hidden
-    xdg: Option<XdgShell>,       // only for `probe_edge`
+    xdg: Option<XdgShell>,       // for `probe_edge` and the menu
     probe: Option<Popup>,        // waiting for an answer; must drop before `layer`
+    menu: Option<OpenMenu>,      // must drop before `layer`
     edge: Edge,
     gaps: (i32, i32), // what panels take up on the right and bottom of the screen
     seen: Vec<Seen>,
@@ -286,7 +367,15 @@ struct App {
     frame: Frame,                        // what the surface we draw on covers of it
     canvas: Option<Canvas>,              // orb only, while shown; must drop after `gpu`
     orb: Option<OrbGlobals>,             // orb only
+    text: Option<TextLayer>,             // orb only, while shown
+    lines: Lines,
+    redraw_text: bool,
+    text_up: bool, // there is text on its surface
+    fractional: Option<WpFractionalScaleV1>, // the layer surface's, while shown
+    frac_scale: Option<f64>, // the exact scale, if the compositor says
     seats: SeatState,
+    seat: Option<WlSeat>,
+    keyboard: Option<WlKeyboard>,
     pointer: Option<(WlPointer, Option<WpCursorShapeDeviceV1>)>,
     cursors: Option<CursorShapeManager>,
     entered: u32, // serial of the pointer's last arrival, needed to change its shape
@@ -296,7 +385,8 @@ struct App {
     style: Style,
     scale: i32,
     ui: Arc<UiState>,
-    on_click: Box<dyn Fn()>,
+    phrase: String,
+    on_action: Box<dyn Fn(Action)>,
     anim: Anim,
     error: Option<anyhow::Error>,
     exit: bool,
@@ -322,13 +412,15 @@ struct Seen {
 
 struct OrbGlobals {
     shm: Shm,
-    _pool: SlotPool,
-    clear: Buffer, // one transparent pixel
+    pool: SlotPool, // for the text and the menu too
+    clear: Buffer,  // one transparent pixel
     viewporter: WpViewporter,
     subcompositor: SubcompositorState,
+    fractional: Option<WpFractionalScaleManagerV1>,
+    painter: Painter,
 }
 
-fn run(style: Style, ui: Arc<UiState>, on_click: Box<dyn Fn()>) -> Result<()> {
+fn run(style: Style, ui: Arc<UiState>, phrase: String, on_action: Box<dyn Fn(Action)>) -> Result<()> {
     let conn = Connection::connect_to_env().context("no Wayland compositor")?;
     let (globals, mut queue) = registry_queue_init(&conn)?;
     let qh = queue.handle();
@@ -341,13 +433,16 @@ fn run(style: Style, ui: Arc<UiState>, on_click: Box<dyn Fn()>) -> Result<()> {
             let mut pool = SlotPool::new(4, &shm)?;
             let (clear, pixel) = pool.create_buffer(1, 1, 4, wl_shm::Format::Argb8888)?;
             pixel.fill(0);
+            ui.want_captions();
             Some(OrbGlobals {
                 shm,
-                _pool: pool,
+                pool,
                 clear,
                 viewporter: globals.bind(&qh, 1..=1, ()).context("the compositor has no viewporter")?,
                 subcompositor: SubcompositorState::bind(compositor.wl_compositor().clone(), &globals, &qh)
                     .context("wl_subcompositor missing")?,
+                fractional: globals.bind(&qh, 1..=1, ()).ok(),
+                painter: Painter::new(),
             })
         }
         Style::Waves => None,
@@ -369,6 +464,7 @@ fn run(style: Style, ui: Arc<UiState>, on_click: Box<dyn Fn()>) -> Result<()> {
         layer: None,
         xdg: XdgShell::bind(&globals, &qh).ok(),
         probe: None,
+        menu: None,
         edge: Edge::Known,
         gaps: (0, 0),
         seen: Vec::new(),
@@ -377,7 +473,15 @@ fn run(style: Style, ui: Arc<UiState>, on_click: Box<dyn Fn()>) -> Result<()> {
         frame: Frame { x: 0, y: 0, w: w as i32, h: h as i32 },
         canvas: None,
         orb,
+        text: None,
+        lines: Lines::default(),
+        redraw_text: false,
+        text_up: false,
+        fractional: None,
+        frac_scale: None,
         seats: SeatState::new(&globals, &qh),
+        seat: None,
+        keyboard: None,
         pointer: None,
         cursors: CursorShapeManager::bind(&globals, &qh).ok(),
         entered: 0,
@@ -387,7 +491,8 @@ fn run(style: Style, ui: Arc<UiState>, on_click: Box<dyn Fn()>) -> Result<()> {
         style,
         scale: 1,
         ui,
-        on_click,
+        phrase,
+        on_action,
         anim: Anim { start: now, last: now, weights: [1.0, 0.0, 0.0, 0.0], mic: 0.0, voice: 0.0, tasks: 0.0, phase: 0.0, fade: 0.0, show: 0.0, echo: [0.0; 4], energy: 0.0, spin: 0.0, pos: [0.0; 2], trail: [[0.0; 2]; TRAIL] },
         error: None,
         exit: false,
@@ -438,6 +543,13 @@ impl App {
             surface.set_input_region(Some(region.wl_region())); // the sheet takes the clicks
             let sheet = orb.viewporter.get_viewport(layer.wl_surface(), qh, ());
             self.canvas = Some(Canvas { surface, sub, sheet });
+            self.fractional = orb.fractional.as_ref().map(|m| m.get_fractional_scale(layer.wl_surface(), qh, ()));
+            let (sub, surface) = orb.subcompositor.create_subsurface(layer.wl_surface().clone(), qh); // above the orb's
+            surface.set_input_region(Some(region.wl_region())); // clicks go through it
+            let viewport = orb.viewporter.get_viewport(&surface, qh, ());
+            self.text = Some(TextLayer { surface, sub, viewport, buffer: None, at: (0, 0), home: [0.0; 2] });
+            self.text_up = false;
+            self.lines.reset();
         }
         layer.commit();
         self.layer = Some(layer);
@@ -588,11 +700,198 @@ impl App {
 
     fn hide(&mut self) {
         self.probe = None;
+        self.menu = None;
+        self.text = None;
+        self.text_up = false;
+        self.lines.reset();
+        if let Some(f) = self.fractional.take() {
+            f.destroy();
+        }
         self.output = None;
         self.gpu = None; // before the surface it draws into
         self.canvas = None;
         self.layer = None; // dropping it destroys the surface
         let _ = self.conn.flush();
+    }
+
+    /// The scale to draw text and the menu at.
+    fn paint_scale(&self) -> f64 {
+        self.frac_scale.unwrap_or(self.scale as f64)
+    }
+
+    /// Take what is to be shown from the feed, and draw the text's surface if it changed.
+    fn update_text(&mut self) {
+        let now = Instant::now();
+        let taken = self.ui.captions().map(|mut c| c.take(self.ui.played())).unwrap_or_default();
+        let (shown, visible) = (self.ui.show_text(), self.ui.visible());
+        let Some(orb) = &mut self.orb else { return };
+        self.redraw_text |= orb.painter.poll();
+        if !shown || !visible {
+            self.lines.reset();
+        } else {
+            let before = (self.lines.current.clone(), self.lines.leaving.is_some());
+            let painter = &mut orb.painter;
+            let mut width = |text: &str| painter.measure(text, TEXT_SIZE);
+            if let Some(user) = &taken.user {
+                self.lines.user(user.as_deref(), now, &mut width, TEXT_MAX);
+            }
+            if taken.cut {
+                self.lines.end();
+            }
+            for (i, word) in taken.words.iter().enumerate() {
+                // the words said at the same moment come before the ones still to be said
+                let mut next = taken.words[i + 1..].to_vec();
+                next.extend_from_slice(&taken.upcoming);
+                self.lines.word(word, &next, now, &mut width, TEXT_MAX);
+            }
+            self.lines.tick(now, self.ui.mode());
+            self.redraw_text |= before != (self.lines.current.clone(), self.lines.leaving.is_some());
+        }
+
+        // not while the orb is flying or dragged: its trail would run through the text
+        let a = &self.anim;
+        let moving = a.show < 1.0
+            || self.grab.as_ref().is_some_and(|g| g.moved)
+            || trail_offsets(a.pos, &a.trail)[TRAIL - 1].iter().any(|x| x.abs() > 0.01);
+        let up = !moving && !self.lines.is_empty();
+        let home = a.pos;
+        let redraw = self.redraw_text || self.lines.animating(now);
+        let scale = self.paint_scale();
+        let at = self.text_place(home, scale);
+        let Some(text) = &mut self.text else { return };
+        if !up {
+            if self.text_up {
+                text.surface.attach(None, 0, 0);
+                text.surface.commit(); // takes effect with the sheet's commit
+                text.buffer = None;
+                self.text_up = false;
+            }
+            self.redraw_text = true; // when it comes back
+            return;
+        }
+        if at != text.at {
+            text.sub.set_position(at.0, at.1);
+            text.at = at;
+        }
+        if !redraw && self.text_up && home == text.home {
+            return;
+        }
+        let Some(orb) = &mut self.orb else { return };
+        let image = draw_lines(&self.lines, &mut orb.painter, home[0] - at.0 as f32, scale, now);
+        match image.to_shm(&mut orb.pool) {
+            Ok(buffer) => {
+                if let Err(e) = buffer.attach_to(&text.surface) {
+                    log::warn!("overlay: text: {e}");
+                    return;
+                }
+                text.surface.damage_buffer(0, 0, image.w as i32, image.h as i32);
+                text.viewport.set_destination(TEXT_W, TEXT_H);
+                text.surface.commit();
+                text.buffer = Some(buffer);
+                text.home = home;
+                self.text_up = true;
+                self.redraw_text = false;
+            }
+            Err(e) => log::warn!("overlay: text: {e:#}"),
+        }
+    }
+
+    /// Where the text's surface goes: its pill centred under the orb, moved sideways if that
+    /// would be off the sheet, on whole pixels.
+    fn text_place(&self, orb: [f32; 2], scale: f64) -> (i32, i32) {
+        let screen = self.screen();
+        let step = grid(scale);
+        let snap = |x: f32, origin: i32| {
+            // the screen's top left is on a pixel; the sheet's may not be
+            let abs = x as i32 - origin;
+            abs.div_euclid(step) * step + origin
+        };
+        let x = (orb[0] - TEXT_W as f32 / 2.0).clamp(0.0, (self.sheet.0 - TEXT_W).max(0) as f32);
+        let y = orb[1] + PILL_BELOW - PILL_TOP;
+        (snap(x, screen.x), snap(y, screen.y))
+    }
+
+    /// The right button went down on the orb: open its menu there.
+    fn open_menu(&mut self, qh: &QueueHandle<Self>, at: (f64, f64), serial: u32) {
+        self.menu = None;
+        let scale = self.paint_scale();
+        let step = grid(scale);
+        let screen = self.screen();
+        let menu = Menu::new(&self.phrase, self.ui.wake(), self.ui.show_text());
+        let (w, h) = menu.size(step);
+        let (Some(xdg), Some(layer), Some(seat), Some(orb)) = (&self.xdg, &self.layer, &self.seat, &self.orb) else { return };
+        let Ok(pos) = XdgPositioner::new(xdg) else { return };
+        let snap = |x: f64, origin: i32| (x as i32 - origin).div_euclid(step) * step + origin;
+        pos.set_size(w, h);
+        pos.set_anchor_rect(snap(at.0, screen.x), snap(at.1, screen.y), 1, 1);
+        pos.set_anchor(xdg_positioner::Anchor::TopLeft);
+        pos.set_gravity(Gravity::BottomRight);
+        pos.set_constraint_adjustment(
+            ConstraintAdjustment::FlipX | ConstraintAdjustment::FlipY | ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY,
+        );
+        let surface = self.compositor.create_surface(qh);
+        let Ok(popup) = Popup::from_surface(None, &pos, qh, surface, xdg) else { return };
+        layer.get_popup(popup.xdg_popup());
+        popup.xdg_popup().grab(seat, serial); // the compositor closes it on a click outside
+        let viewport = orb.viewporter.get_viewport(popup.wl_surface(), qh, ());
+        viewport.set_destination(w, h);
+        popup.wl_surface().commit();
+        self.menu = Some(OpenMenu { viewport, menu, buffer: None, popup });
+    }
+
+    fn draw_menu(&mut self) {
+        let scale = self.paint_scale();
+        let step = grid(scale);
+        let (Some(open), Some(orb)) = (&mut self.menu, &mut self.orb) else { return };
+        let image = open.menu.draw(&mut orb.painter, scale, step);
+        let surface = open.popup.wl_surface();
+        match image.to_shm(&mut orb.pool) {
+            Ok(buffer) if buffer.attach_to(surface).is_ok() => {
+                surface.damage_buffer(0, 0, image.w as i32, image.h as i32);
+                surface.commit();
+                open.buffer = Some(buffer);
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("overlay: menu: {e:#}"),
+        }
+    }
+
+    /// A row of the menu was used. It stays open, showing the switch's new state.
+    fn act(&mut self, action: Action) {
+        match action {
+            Action::Wake(on) => self.ui.set_wake(Some(on)), // at once; the conversation confirms it
+            Action::ShowText(on) => self.ui.set_show_text(on),
+            Action::Interrupt => {}
+        }
+        (self.on_action)(action);
+        self.draw_menu();
+    }
+
+    fn menu_pointer(&mut self, e: &PointerEvent) {
+        let Some(open) = &mut self.menu else { return };
+        let at = open.menu.row_at(e.position.0, e.position.1);
+        match e.kind {
+            PointerEventKind::Enter { serial } => {
+                open.menu.hot = at;
+                self.entered = serial;
+                self.set_cursor(Shape::Default);
+                self.draw_menu();
+            }
+            PointerEventKind::Motion { .. } if open.menu.hot != at => {
+                open.menu.hot = at;
+                self.draw_menu();
+            }
+            PointerEventKind::Leave { .. } => {
+                open.menu.hot = None;
+                self.draw_menu();
+            }
+            PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                if let Some(action) = at.and_then(|i| open.menu.activate(i)) {
+                    self.act(action);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn pixel_size(&self) -> (u32, u32) {
@@ -805,6 +1104,7 @@ impl App {
         if self.style == Style::Orb {
             self.set_frame(self.frame_for());
             self.set_target();
+            self.update_text();
         }
         let u = self.uniforms();
         let layer = self.layer.as_ref().unwrap();
@@ -933,7 +1233,11 @@ impl LayerShellHandler for App {
 }
 
 impl PopupHandler for App {
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Popup, c: PopupConfigure) {
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup, c: PopupConfigure) {
+        if self.menu.as_ref().is_some_and(|m| m.popup == *popup) {
+            self.draw_menu();
+            return;
+        }
         self.probe = None;
         let (right, bottom) = (c.position.0 - self.sheet.0, c.position.1 - self.sheet.1);
         if right.max(bottom) > FAR / 2 {
@@ -954,7 +1258,11 @@ impl PopupHandler for App {
         }
         log::debug!("overlay: {right} px to the right edge, {bottom} px to the bottom");
     }
-    fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Popup) {
+    fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup) {
+        if self.menu.as_ref().is_some_and(|m| m.popup == *popup) {
+            self.menu = None;
+            return;
+        }
         self.probe = None;
     }
 }
@@ -971,7 +1279,11 @@ impl SeatHandler for App {
     }
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: WlSeat, capability: Capability) {
+        if self.style == Style::Orb && capability == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = self.seats.get_keyboard(qh, &seat, None).ok(); // for the menu; it only hears that
+        }
         if capability == Capability::Pointer && self.pointer.is_none() {
+            self.seat = Some(seat.clone());
             if let Ok(pointer) = self.seats.get_pointer(qh, &seat) {
                 let shape = self.cursors.as_ref().map(|c| c.get_shape_device(&pointer, qh));
                 self.pointer = Some((pointer, shape));
@@ -979,7 +1291,13 @@ impl SeatHandler for App {
         }
     }
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat, capability: Capability) {
+        if capability == Capability::Keyboard {
+            if let Some(k) = self.keyboard.take() {
+                k.release();
+            }
+        }
         if capability == Capability::Pointer {
+            self.menu = None;
             self.let_go();
             if let Some((pointer, shape)) = self.pointer.take() {
                 if let Some(shape) = shape {
@@ -992,9 +1310,29 @@ impl SeatHandler for App {
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
 }
 
+impl KeyboardHandler for App {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: u32, event: KeyEvent) {
+        let Some(open) = &mut self.menu else { return };
+        match open.menu.key(event.keysym) {
+            Key::Nothing => {}
+            Key::Redraw => self.draw_menu(),
+            Key::Close => self.menu = None,
+            Key::Act(action) => self.act(action),
+        }
+    }
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: u32, _: KeyEvent) {}
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: u32, _: Modifiers, _: u32) {}
+}
+
 impl PointerHandler for App {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &WlPointer, events: &[PointerEvent]) {
         for e in events {
+            if self.menu.as_ref().is_some_and(|m| *m.popup.wl_surface() == e.surface) {
+                self.menu_pointer(e);
+                continue;
+            }
             if self.layer.as_ref().map(|l| l.wl_surface()) != Some(&e.surface) {
                 continue;
             }
@@ -1011,10 +1349,13 @@ impl PointerHandler for App {
                     }
                     self.set_cursor(Shape::Grabbing);
                 }
+                PointerEventKind::Press { button: BTN_RIGHT, serial, .. } if self.ui.visible() && self.grab.is_none() => {
+                    self.open_menu(qh, e.position, serial);
+                }
                 PointerEventKind::Motion { .. } => self.drag(e.position),
                 PointerEventKind::Release { button: BTN_LEFT, .. } => {
                     if self.grab.as_ref().is_some_and(|g| !g.moved) {
-                        (self.on_click)();
+                        (self.on_action)(Action::Interrupt);
                     }
                     self.let_go();
                     self.set_cursor(Shape::Grab);
@@ -1039,6 +1380,22 @@ impl Dispatch<WpViewport, ()> for App {
     fn event(_: &mut Self, _: &WpViewport, _: wp_viewport::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
+impl Dispatch<WpFractionalScaleManagerV1, ()> for App {
+    fn event(_: &mut Self, _: &WpFractionalScaleManagerV1, _: wp_fractional_scale_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+impl Dispatch<WpFractionalScaleV1, ()> for App {
+    fn event(app: &mut Self, _: &WpFractionalScaleV1, e: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = e {
+            let scale = scale as f64 / 120.0;
+            if app.frac_scale != Some(scale) {
+                app.frac_scale = Some(scale);
+                app.redraw_text = true;
+                app.draw_menu();
+            }
+        }
+    }
+}
+
 impl ProvidesRegistryState for App {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry
@@ -1055,12 +1412,55 @@ delegate_xdg_window!(App);
 delegate_registry!(App);
 delegate_seat!(App);
 delegate_pointer!(App);
+delegate_keyboard!(App);
 delegate_shm!(App);
 delegate_subcompositor!(App);
+
+/// Centred on `centre`, moved sideways if it would leave its surface.
+fn pill_left(centre: f32, width: f32) -> f32 {
+    (centre - width / 2.0).min(TEXT_W as f32 - TEXT_EDGE - width).max(TEXT_EDGE)
+}
+
+/// Draw the text's surface: a pill, and in it the current line coming in as the one before rises
+/// out of its way. `centre`: the orb's, in logical px from the surface's left.
+fn draw_lines(lines: &Lines, painter: &mut Painter, centre: f32, scale: f64, now: Instant) -> Image {
+    let mut image = Image::new(TEXT_W, TEXT_H, scale);
+    let coming = lines.current.as_ref().map_or(0.0, |l| progress(l.since, now));
+    let going = lines.leaving.as_ref().map_or(0.0, |(l, _)| 1.0 - progress(l.since, now));
+    // one line replacing another keeps the pill; otherwise it comes and goes with its line
+    let replacing = lines.current.is_some() && lines.leaving.as_ref().is_some_and(|(_, rise)| *rise > 0.0);
+
+    let width = lines.room(now) + 2.0 * PILL_PAD;
+    let left = pill_left(centre, width);
+    image.panel(left, PILL_TOP, width, PILL_H, PILL_H / 2.0);
+    let clip = [left + PILL_PAD / 2.0, PILL_TOP + 1.0, left + width - PILL_PAD / 2.0, PILL_TOP + PILL_H - 1.0];
+    let top = PILL_TOP + (PILL_H - TEXT_SIZE * 1.3) / 2.0;
+
+    let leaving = lines.leaving.iter().map(|(l, rise)| (l, going, -rise * (1.0 - going)));
+    let current = lines.current.iter().map(|l| (l, coming, 0.0));
+    for (line, alpha, dy) in leaving.chain(current) {
+        let mut text = painter.text(&line.text, TEXT_SIZE, scale as f32);
+        let white = if line.who == Who::Harold { 0.97 } else { 0.72 };
+        let alpha = if replacing { alpha } else { 1.0 };
+        painter.draw(&mut image, &mut text, left + PILL_PAD, top + dy, rgba(255, 255, 255, white * alpha), Some(clip));
+    }
+    if !replacing {
+        image.fade(coming.max(going));
+    }
+    image
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steps_land_on_whole_pixels() {
+        assert_eq!([1.0, 1.25, 1.5, 1.6, 2.0, 4.0 / 3.0].map(grid), [1, 4, 2, 5, 1, 3]);
+        for s in [1.25, 1.5, 1.6, 4.0 / 3.0] {
+            assert!(((TEXT_W * grid(s)) as f64 * s).fract().abs() < 1e-6 && TEXT_W % grid(s) == 0 && TEXT_H % grid(s) == 0);
+        }
+    }
 
     #[test]
     fn corrects_the_probe_by_the_side_without_a_panel() {
@@ -1078,8 +1478,20 @@ mod tests {
 
     #[test]
     fn stays_off_the_panels() {
-        assert_eq!(keep_on([-50.0, 9999.0], (1000, 800)), [ORB_REACH, 800.0 - ORB_REACH]);
+        assert_eq!(keep_on([-50.0, 9999.0], (1000, 800)), [ORB_REACH, 800.0 - ORB_REACH_BELOW]);
         assert_eq!(keep_on([500.0, 400.0], (1000, 800)), [500.0, 400.0]);
+    }
+
+    #[test]
+    fn the_pill_stays_on_its_surface() {
+        // the orb as close to the sides as it goes, and the widest line
+        let width = TEXT_MAX + 2.0 * PILL_PAD;
+        for centre in [ORB_REACH, TEXT_W as f32 / 2.0, TEXT_W as f32 - ORB_REACH] {
+            let left = pill_left(centre, width);
+            assert!(left >= TEXT_EDGE && left + width <= TEXT_W as f32 - TEXT_EDGE, "{left}");
+        }
+        assert!(PILL_BELOW + PILL_H < ORB_REACH_BELOW);
+        assert!(PILL_TOP + PILL_H <= TEXT_H as f32);
     }
 
     #[test]
