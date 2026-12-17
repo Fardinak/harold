@@ -97,9 +97,9 @@ const TEXT_H: i32 = 60;
 const TEXT_SIZE: f32 = 15.0;
 const TEXT_MAX: f32 = 360.0;
 /// The pill behind the text: its top on the surface, its height, and the space at its ends.
-const PILL_TOP: f32 = 15.0;
-const PILL_H: f32 = 30.0;
-const PILL_PAD: f32 = 14.0;
+const PILL_TOP: f32 = 13.0;
+const PILL_H: f32 = 34.0;
+const PILL_PAD: f32 = 18.0;
 /// From the orb's centre down to the pill.
 const PILL_BELOW: f32 = 102.0;
 /// The least space between the pill and the sides of its surface.
