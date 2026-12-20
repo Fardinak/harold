@@ -214,9 +214,9 @@ one JSON object per line each way:
 ```
 
 The CLI wraps it: `harold toggle|pause|resume|interrupt|status` and
-`harold notify "Your build finished" --source CI [--urgent]`. A notification is phrased to the
-model as `[A message from CI: …] Tell the user about it briefly and naturally.`, so Harold says it
-in his own words. The socket also keeps a second Harold from starting.
+`harold notify "Your build finished" --source CI [--urgent]`. Harold reads a notification out
+as it is ("Heads-up from CI. Your build finished."), and can't act on it. The socket also keeps a
+second Harold from starting.
 
 ## The cascade pipeline: Parakeet → Claude → Silencio-2
 

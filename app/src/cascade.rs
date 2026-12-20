@@ -18,7 +18,7 @@ use crate::agent::{self, Finished, TaskManager};
 use crate::asr::{Asr, Heard};
 use crate::audio::{Frame, Mic, Speaker, Vad, VadConfig, VadEvent};
 use crate::brain::{Action, ActionFilter, Brain, BrainEvent};
-use crate::session::{conversation_log, Control, Kind, Observed, ResponseReport, Status};
+use crate::session::{conversation_log, notification_prompt, Control, Kind, Observed, ResponseReport, Status};
 use crate::silero::SileroModel;
 use crate::transcriber::asks_to_cancel;
 use crate::tts::{Sentences, Speech, Spoken};
@@ -213,10 +213,7 @@ impl Cascade {
             Control::Resume => self.resume(),
             Control::Interrupt => self.interrupt(),
             Control::Notify { text, source, urgent } => {
-                let msg = match source {
-                    Some(src) => format!("[A message from {src}: {text}] Tell the user about it briefly and naturally."),
-                    None => format!("[A message for the user: {text}] Tell the user about it briefly and naturally."),
-                };
+                let msg = notification_prompt(&text, source.as_deref());
                 self.say(&format!("📣 {}{text}\n", if urgent { "(urgent) " } else { "" }));
                 self.pending_announcements.push_back(Announcement { msg, urgent });
                 self.try_announce().await;
